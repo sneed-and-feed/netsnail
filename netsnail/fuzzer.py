@@ -526,7 +526,7 @@ def _run_wasm32_chaos_pass(
 
         return {
             "backend": "wasm32_simd128",
-            "runtime": f"node ({node_exe})",
+            "runtime": "node",
             "elapsed_sec": meta["elapsed_sec"],
             "num_ticks": num_ticks,
             "num_players": num_players,
@@ -698,6 +698,15 @@ def run_cross_isa_chaos_fuzzer(
         and mxcsr_report["zero_ulp_resilient"]
     )
 
+    repo_root = Path(__file__).resolve().parent.parent
+
+    def _rel_posix(p: Path) -> str:
+        rp = p.resolve()
+        try:
+            return rp.relative_to(repo_root).as_posix()
+        except ValueError:
+            return rp.name
+
     receipt: Dict[str, Any] = {
         "schema_version": "1.0.0",
         "verifier": "NetSnail Cross-ISA BLAKE3 Differential Chaos Fuzzer (netsnail/fuzzer.py)",
@@ -710,8 +719,8 @@ def run_cross_isa_chaos_fuzzer(
         "full_arena_hashed_every_tick": full_arena_hash_every_tick,
         "wall_time_sec": round(wall_sec, 4),
         "artifacts": {
-            "native_library": str(dll_path).replace("\\", "/"),
-            "wasm32_module": str(wasm_path).replace("\\", "/"),
+            "native_library": _rel_posix(dll_path),
+            "wasm32_module": _rel_posix(wasm_path),
         },
         "backends": {
             "x86_64_simd": res_simd,

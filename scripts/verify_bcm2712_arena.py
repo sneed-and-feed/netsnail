@@ -23,12 +23,12 @@ from __future__ import annotations
 import argparse
 import ctypes
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Any, Dict, Optional
 
@@ -36,6 +36,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from netsnail.arena import NT_ARENA_BYTES, NetTwinArena
 from scripts.verify_zero_alloc import (
     REQUIRED_NATIVE_EXPORTS,
     REQUIRED_WASM_BRIDGE_EXPORTS,
@@ -126,8 +127,8 @@ pub struct CacheTelemetry {
 
 struct CacheLevel<const SETS: usize, const WAYS: usize> {
     tags: [[i64; WAYS]; SETS],
-    lru: [[u32; WAYS]; SETS],
-    tick: u32,
+    lru: [[u64; WAYS]; SETS],
+    tick: u64,
     hits: u64,
     misses: u64,
     capacity_evictions: u64,
@@ -259,6 +260,10 @@ impl Rng {
     }
 }
 
+struct GlobalHierCell(core::cell::UnsafeCell<Bcm2712Hierarchy>);
+unsafe impl Sync for GlobalHierCell {}
+static GLOBAL_HIER: GlobalHierCell = GlobalHierCell(core::cell::UnsafeCell::new(Bcm2712Hierarchy::new()));
+
 #[no_mangle]
 pub unsafe extern "C" fn simulate_netsnail_arena_workload(
     arena_size_bytes: u64,
@@ -269,8 +274,7 @@ pub unsafe extern "C" fn simulate_netsnail_arena_workload(
         return -1;
     }
 
-    static mut GLOBAL_HIER: Bcm2712Hierarchy = Bcm2712Hierarchy::new();
-    let hier = &mut *core::ptr::addr_of_mut!(GLOBAL_HIER);
+    let hier = &mut *GLOBAL_HIER.0.get();
     hier.reset();
 
     let mut rng = Rng::new(0x4E45_5453_4E41_494C);
@@ -408,25 +412,19 @@ class CTypesTelemetry(ctypes.Structure):
 
 
 def build_or_load_rust_cache_kernel() -> Optional[Any]:
-    cache_dir = Path(tempfile.gettempdir()) / "netsnail_bcm2712_cache_sim_v1"
+    cache_dir = _REPO_ROOT / "target" / "bcm2712_cache_sim"
     cache_dir.mkdir(parents=True, exist_ok=True)
+    src_hash = hashlib.sha256(RUST_CACHE_SRC.encode("utf-8")).hexdigest()[:12]
     if sys.platform == "win32":
-        lib_name = "bcm2712_netsnail_cache_sim.dll"
+        lib_name = f"bcm2712_netsnail_cache_sim_{src_hash}.dll"
     elif sys.platform == "darwin":
-        lib_name = "libbcm2712_netsnail_cache_sim.dylib"
+        lib_name = f"libbcm2712_netsnail_cache_sim_{src_hash}.dylib"
     else:
-        lib_name = "libbcm2712_netsnail_cache_sim.so"
+        lib_name = f"libbcm2712_netsnail_cache_sim_{src_hash}.so"
     dll_path = cache_dir / lib_name
-    src_path = cache_dir / "bcm2712_netsnail_cache_sim.rs"
+    src_path = cache_dir / f"bcm2712_netsnail_cache_sim_{src_hash}.rs"
 
-    need_build = not dll_path.is_file()
-    if src_path.is_file():
-        if src_path.read_text(encoding="utf-8") != RUST_CACHE_SRC:
-            need_build = True
-    else:
-        need_build = True
-
-    if need_build:
+    if not dll_path.is_file():
         src_path.write_text(RUST_CACHE_SRC, encoding="utf-8")
         try:
             cmd = ["rustc", "--crate-type", "cdylib", "-C", "opt-level=3", "-o", str(dll_path), str(src_path)]
@@ -450,20 +448,26 @@ def build_or_load_rust_cache_kernel() -> Optional[Any]:
 def verify_bcm2712_arena(
     num_references: int = 50_000_000,
     output_path: Optional[str] = None,
+    *,
+    write_output: bool = True,
 ) -> Dict[str, Any]:
     out_file = Path(output_path) if output_path else (_REPO_ROOT / "results" / "bcm2712_cache_receipts.json")
 
     print("================================================================================")
     print("  Broadcom BCM2712 Cortex-A76 Cache Hierarchy & Static Allocator Verifier")
     print("================================================================================")
-    print(f"Target Architecture : {BCM2712_SPECS['hardware_target']} // {BCM2712_SPECS['cpu_core']}")
+    print(f"Target Geometry     : {BCM2712_SPECS['hardware_target']} // {BCM2712_SPECS['cpu_core']} (software cache simulation)")
     print(f"L1d                 : 64 KB (4-way, 256 sets, 64 B lines)")
     print(f"L2 (Rewind Ring)    : 512 KB (8-way, 1024 sets, 64 B lines) -> Tier A+B = 320 KB (5/8 ways)")
     print(f"L3 (Shared LLd)     : 2.0 MB (16-way, 2048 sets, 64 B lines) -> NetTwinArena = 1.50 MB (12/16 ways)")
     print(f"References          : {num_references:,}")
     print("--------------------------------------------------------------------------------")
 
-    # Verify partition math statically
+    # Verify partition math and exact ctypes sizeof(NetTwinArena) match
+    arena_sizeof = ctypes.sizeof(NetTwinArena)
+    assert arena_sizeof == NT_ARENA_BYTES == ARENA_SPEC["nominal_size_bytes"] == 1_572_864, (
+        f"sizeof(NetTwinArena)={arena_sizeof} != expected 1,572,864 B"
+    )
     offsets = ARENA_SPEC["partition_offsets"]
     sizes = ARENA_SPEC["partition_sizes"]
     for i, (off, sz) in enumerate(zip(offsets, sizes)):
@@ -471,22 +475,25 @@ def verify_bcm2712_arena(
         assert sz % 64 == 0, f"Partition {i} size {sz} not 64B multiple"
         if i + 1 < len(offsets):
             assert off + sz == offsets[i + 1], f"Gap/overlap between partition {i} and {i + 1}"
-    assert offsets[-1] + sizes[-1] == ARENA_SPEC["nominal_size_bytes"] == 1_572_864
+    assert offsets[-1] + sizes[-1] == arena_sizeof
     assert sizes[0] + sizes[1] == ARENA_SPEC["rewind_ring_bytes"] == 327_680
 
-    # Static binary audit
+    # Static binary audit — fail hard if compiled shared library is missing
     zero_alloc_report = audit_zero_alloc(require_both=False)
     nat_audit = zero_alloc_report["native"]
     wasm_audit = zero_alloc_report["wasm32"]
+    if not nat_audit.get("audited"):
+        print(
+            "[ERROR] Compiled netsnail_rs shared library not found! Run `cargo build --release` first.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     alloc_count = len(nat_audit.get("heap_allocators_imported", [])) + len(
         wasm_audit.get("heap_allocators_imported", [])
     )
-    audit_status = (
-        "ZERO_DYNAMIC_ALLOCATIONS_VERIFIED"
-        if (nat_audit.get("audited") or wasm_audit.get("audited")) and alloc_count == 0
-        else ("PENDING_COMPILATION" if alloc_count == 0 else "ALLOCATOR_DETECTED")
-    )
-    print(f"[Audit] Native Audited: {nat_audit.get('audited')} | WASM32 Audited: {wasm_audit.get('audited')}")
+    audit_passed = bool(nat_audit.get("passed")) and (not wasm_audit.get("audited") or bool(wasm_audit.get("passed"))) and alloc_count == 0
+    audit_status = "ZERO_DYNAMIC_ALLOCATIONS_VERIFIED" if audit_passed else "AUDIT_FAILED"
+    print(f"[Audit] Native Audited: {nat_audit.get('audited')} ({nat_audit.get('path')}) | WASM32 Audited: {wasm_audit.get('audited')}")
     print(f"[Audit] Dynamic Heap Allocators Detected: {alloc_count} ({audit_status})")
 
     rust_lib = build_or_load_rust_cache_kernel()
@@ -531,9 +538,10 @@ def verify_bcm2712_arena(
     )
 
     receipts: Dict[str, Any] = {
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0",
         "version": "0.2.0",
-        "verifier": "Broadcom BCM2712 Cortex-A76 Hardware Cache Verifier (scripts/verify_bcm2712_arena.py)",
+        "verifier": "Broadcom BCM2712 Cortex-A76 Geometry Cache Simulator (scripts/verify_bcm2712_arena.py)",
+        "methodology": "50M-reference software cache simulation against Broadcom BCM2712 geometry (not measured on physical Raspberry Pi 5 hardware)",
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "hardware_target": BCM2712_SPECS["hardware_target"],
         "cpu_core": BCM2712_SPECS["cpu_core"],
@@ -592,25 +600,28 @@ def verify_bcm2712_arena(
             "l3_capacity_evictions": l3_evictions,
             "target_threshold_pct": target_lld_miss_rate,
             "all_cache_targets_passed": target_achieved,
-            "all_allocator_audits_passed": alloc_count == 0,
-            "overall_verification_status": "PASS" if (target_achieved and alloc_count == 0) else "FAIL",
+            "all_allocator_audits_passed": audit_passed,
+            "overall_verification_status": "PASS" if (target_achieved and audit_passed) else "FAIL",
         },
     }
 
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text(json.dumps(receipts, indent=2), encoding="utf-8")
-    print(f"\n[Saved] Receipts written to: {out_file}")
+    if write_output:
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(json.dumps(receipts, indent=2) + "\n", encoding="utf-8")
+        print(f"\n[Saved] Receipts written to: {out_file}")
+    else:
+        print("\n[No-Write] Skipped writing JSON receipts (--no-write).")
 
     assert l3_evictions == 0, f"Expected 0 L3 capacity evictions, observed {l3_evictions}!"
     assert lld_miss_rate < target_lld_miss_rate, (
         f"LLd miss rate {lld_miss_rate:.5f}% exceeds target {target_lld_miss_rate:.3f}%!"
     )
-    assert alloc_count == 0, f"Dynamic heap allocators detected ({alloc_count})!"
+    assert audit_passed, f"Static binary audit failed: native={nat_audit}, wasm32={wasm_audit}"
     return receipts
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="BCM2712 Hardware Cache Verifier for NetSnail NetTwinArena")
+    parser = argparse.ArgumentParser(description="BCM2712 Geometry Cache Simulator for NetSnail NetTwinArena")
     parser.add_argument("--refs", type=int, default=50_000_000, help="Number of memory references to simulate")
     parser.add_argument(
         "--output",
@@ -618,6 +629,15 @@ if __name__ == "__main__":
         default=None,
         help="Output JSON receipt path (default: results/bcm2712_cache_receipts.json)",
     )
+    parser.add_argument(
+        "--no-write",
+        action="store_true",
+        help="Run verification without writing JSON receipt file",
+    )
     args = parser.parse_args()
-    res = verify_bcm2712_arena(num_references=args.refs, output_path=args.output)
+    res = verify_bcm2712_arena(
+        num_references=args.refs,
+        output_path=args.output,
+        write_output=not args.no_write,
+    )
     sys.exit(0 if res["summary"]["overall_verification_status"] == "PASS" else 1)

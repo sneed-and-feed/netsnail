@@ -31,6 +31,17 @@ except ImportError:
     PEFILE_AVAILABLE = False
 
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _format_repo_relative_path(path: Path) -> str:
+    resolved = path.resolve()
+    try:
+        return resolved.relative_to(_REPO_ROOT).as_posix()
+    except ValueError:
+        return resolved.name
+
+
 FORBIDDEN_ALLOCATORS = frozenset(
     {
         "malloc",
@@ -39,14 +50,25 @@ FORBIDDEN_ALLOCATORS = frozenset(
         "free",
         "aligned_alloc",
         "posix_memalign",
+        "memalign",
+        "valloc",
+        "pvalloc",
         "_aligned_malloc",
+        "_aligned_realloc",
         "_aligned_free",
+        "mmap",
+        "munmap",
         "heapalloc",
         "heaprealloc",
         "heapfree",
         "rtlallocateheap",
         "rtlreallocateheap",
         "rtlfreeheap",
+        "virtualalloc",
+        "virtualalloc2",
+        "virtualfree",
+        "globalalloc",
+        "localalloc",
         "__rust_alloc",
         "__rust_dealloc",
         "__rust_realloc",
@@ -335,6 +357,70 @@ def parse_elf_tables(content: bytes) -> Optional[Tuple[List[str], List[str]]]:
         return None
 
 
+def parse_macho64_tables(content: bytes) -> Optional[Tuple[List[str], List[str]]]:
+    """Pure-Python 64-bit Mach-O (and Fat/Universal) LC_SYMTAB parser returning (all_or_imported, defined_exports)."""
+    if len(content) < 32:
+        return None
+    try:
+        magic_be = struct.unpack_from(">I", content, 0)[0]
+        if magic_be == 0xCAFEBABE and len(content) >= 28:
+            nfat = struct.unpack_from(">I", content, 4)[0]
+            if 8 + nfat * 20 <= len(content) and nfat > 0:
+                _, _, slice_off, slice_sz, _ = struct.unpack_from(">IIIII", content, 8)
+                if slice_off + slice_sz <= len(content):
+                    content = content[slice_off : slice_off + slice_sz]
+                    if len(content) < 32:
+                        return None
+
+        magic_le = struct.unpack_from("<I", content, 0)[0]
+        if magic_le != 0xFEEDFACF:
+            return None
+
+        _, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", content, 0)
+        if 32 + sizeofcmds > len(content):
+            return None
+
+        all_syms: List[str] = []
+        defined_syms: List[str] = []
+        found_symtab = False
+
+        cmd_off = 32
+        for _ in range(ncmds):
+            if cmd_off + 8 > len(content):
+                break
+            cmd, cmdsize = struct.unpack_from("<II", content, cmd_off)
+            if cmdsize < 8 or cmd_off + cmdsize > len(content):
+                break
+            if cmd == 0x2 and cmdsize >= 24:  # LC_SYMTAB
+                symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", content, cmd_off + 8)
+                if symoff + nsyms * 16 <= len(content) and stroff + strsize <= len(content):
+                    found_symtab = True
+                    strtab = content[stroff : stroff + strsize]
+                    for i in range(nsyms):
+                        n_strx, n_type, _, _, _ = struct.unpack_from("<IBBHQ", content, symoff + i * 16)
+                        if 0 < n_strx < len(strtab):
+                            end = strtab.find(b"\x00", n_strx)
+                            if end != -1:
+                                raw_name = strtab[n_strx:end].decode("utf-8", errors="ignore")
+                                if raw_name.startswith("___rust_"):
+                                    norm_name = raw_name[1:]
+                                elif raw_name.startswith("_") and not raw_name.startswith("__"):
+                                    norm_name = raw_name[1:]
+                                else:
+                                    norm_name = raw_name
+                                if norm_name:
+                                    all_syms.append(norm_name)
+                                    if (n_type & 0x0E) != 0x0:
+                                        defined_syms.append(norm_name)
+            cmd_off += cmdsize
+
+        if not found_symtab:
+            return None
+        return all_syms, defined_syms
+    except Exception:
+        return None
+
+
 def _read_uleb128(buf: bytes, pos: int) -> Tuple[int, int]:
     result = 0
     shift = 0
@@ -503,18 +589,22 @@ def audit_native_binary(dll_path: Path) -> Dict[str, Any]:
                     imported_syms.append(dsym)
     else:
         binary_format = "MACH-O"
-        proc = subprocess.run(["nm", "-u", str(dll_path)], capture_output=True, text=True, check=False)
-        if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                parts = line.strip().split()
-                if parts:
-                    imported_syms.append(parts[-1])
-        proc_exp = subprocess.run(["nm", "-gU", str(dll_path)], capture_output=True, text=True, check=False)
-        if proc_exp.returncode == 0:
-            for line in proc_exp.stdout.splitlines():
-                parts = line.strip().split()
-                if parts:
-                    exported_syms.append(parts[-1].lstrip("_"))
+        parsed_macho = parse_macho64_tables(content)
+        if parsed_macho is not None:
+            imported_syms, exported_syms = parsed_macho
+        else:
+            proc = subprocess.run(["nm", "-u", str(dll_path)], capture_output=True, text=True, check=False)
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    parts = line.strip().split()
+                    if parts:
+                        imported_syms.append(parts[-1])
+            proc_exp = subprocess.run(["nm", "-gU", str(dll_path)], capture_output=True, text=True, check=False)
+            if proc_exp.returncode == 0:
+                for line in proc_exp.stdout.splitlines():
+                    parts = line.strip().split()
+                    if parts:
+                        exported_syms.append(parts[-1].lstrip("_"))
 
     forbidden_hits: List[str] = []
     for dll_nm in imported_dlls:
@@ -531,7 +621,7 @@ def audit_native_binary(dll_path: Path) -> Dict[str, Any]:
 
     return {
         "audited": True,
-        "path": str(dll_path).replace("\\", "/"),
+        "path": _format_repo_relative_path(dll_path),
         "format": binary_format,
         "size_bytes": len(content),
         "imported_dlls": sorted(set(imported_dlls)),
@@ -564,7 +654,7 @@ def audit_wasm_binary(wasm_path: Path) -> Dict[str, Any]:
 
     return {
         "audited": True,
-        "path": str(wasm_path).replace("\\", "/"),
+        "path": _format_repo_relative_path(wasm_path),
         "format": "WASM32",
         "size_bytes": parsed["size_bytes"],
         "imports": imports,

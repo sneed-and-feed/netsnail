@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   PYTHONUTF8: "1"
   PYTHONIOENCODING: "utf-8"
@@ -20,10 +24,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -31,31 +35,48 @@ jobs:
         run: |
           python scripts/audit_gfm_math.py README.md docs/ARCHITECTURE.md
 
-  rust-native-and-wasm32:
-    name: Rust #![no_std] Arena (x86_64 + AArch64 + WASM32 +simd128 + Zero-Alloc)
+  lean-formal-verification:
+    name: Lean 4 Formal Verification (0 sorry, 0 warnings)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
+      - name: Verify NetSnail.lean with lean-action
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: formalization
+
+  rust-native-and-wasm32:
+    name: Rust #![no_std] Arena (x86_64 + AArch64 + Apple + WASM32 +simd128 + C11)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,wasm32-unknown-unknown
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,aarch64-apple-darwin,wasm32-unknown-unknown
           components: clippy
 
-      - name: Run Clippy & Multi-Target Checks (Native + AArch64 + WASM32 +simd128)
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy Across Multi-Target & #![no_std] Configurations
         run: |
           cargo clippy --release --all-targets -- -D warnings
-          cargo check --target aarch64-unknown-linux-gnu
+          cargo clippy --no-default-features --release --lib -- -D warnings
+          cargo clippy --target aarch64-unknown-linux-gnu --release --lib -- -D warnings
+          cargo clippy --target aarch64-apple-darwin --release --lib -- -D warnings
           cargo clippy --target wasm32-unknown-unknown --release --lib -- -D warnings
 
-      - name: Run Cargo Release Tests (13 Unit Tests)
+      - name: Run Cargo Release Tests
         run: |
           cargo test --release --verbose
 
@@ -64,32 +85,46 @@ jobs:
           cargo build --release
           cargo build --target wasm32-unknown-unknown --release
 
+      - name: Verify C99, C11, and C++17 Header Compilation
+        run: |
+          gcc -std=c99 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -x c include/net_twin.h
+          gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -x c include/net_twin.h
+          g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -x c++ include/net_twin.h
+
       - name: Audit Zero Dynamic Heap Allocator Imports & WASM32 +simd128 Opcodes
         run: |
           python scripts/verify_zero_alloc.py
 
   python-ffi-and-pytest:
-    name: Python C-ABI FFI, Cross-ISA Chaos & BCM2712 Cache
-    runs-on: ubuntu-latest
+    name: Python FFI, Cross-ISA Lockstep & BCM2712 (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     needs: [rust-native-and-wasm32]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.12"]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: Set up Node.js (WASM32 Differential Execution)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-gnu,wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
 
       - name: Build Native Shared Library & WASM32 Module
         run: |
@@ -98,14 +133,18 @@ jobs:
 
       - name: Install Python Package & Test Dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -e . pytest numpy
+          python -m pip install --upgrade pip "setuptools>=77.0.3"
+          pip install -e ".[dev]"
 
       - name: Run Pytest Verification & Red-Team Suite
+        env:
+          TRIAD_REQUIRE_NATIVE: "1"
         run: |
           pytest -v
 
-      - name: Run Broadcom BCM2712 Cache Hierarchy & Zero-Alloc Verifiers
+      - name: Run Broadcom BCM2712 Geometry Cache Simulation & Zero-Alloc Verifiers
+        env:
+          TRIAD_REQUIRE_NATIVE: "1"
         run: |
-          python scripts/verify_bcm2712_arena.py
+          python scripts/verify_bcm2712_arena.py --no-write
           python scripts/verify_zero_alloc.py

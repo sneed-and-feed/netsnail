@@ -528,7 +528,7 @@ def test_20_bcm2712_cache_residency_and_zero_alloc_binary_audit(tmp_path: Path) 
 # ==============================================================================
 
 def test_v02_delta_lean_vz_stance_multihop_fidelity() -> None:
-    assert netsnail.__version__ == "0.2.0"
+    assert netsnail.__version__ == "0.2.1"
     assert NT_STANCE_MASK_7BIT == 0x007F
     assert NT_POSE_HAS_STAMINA == (1 << 7)
 
@@ -952,4 +952,15 @@ def test_v02_wasm32_simd128_binary_and_zero_ulp_lockstep(tmp_path: Path) -> None
         assert doc["total_player_ticks"] >= 160_000
         assert doc["parity_summary"]["zero_ulp_cross_isa_verified"] is True
         assert doc["wasm32_simd128_audit"]["simd128_0xfd_opcode_bytes"] >= 100
+
+
+def test_v02_native_requirement_and_zero_path_leaks() -> None:
+    assert netsnail.is_native_available() is True
+    results_dir = _REPO_ROOT / "results"
+    if results_dir.is_dir():
+        leak_re = re.compile(r"[a-zA-Z]:[/\\]Users[/\\]|/Users/|/home/", re.IGNORECASE)
+        for jf in sorted(results_dir.glob("*.json")):
+            raw = jf.read_text(encoding="utf-8")
+            assert leak_re.search(raw) is None, f"Absolute machine path leak found in {jf.name}"
+
 

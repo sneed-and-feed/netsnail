@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import ctypes
 import hashlib
+import os
 from pathlib import Path
 import platform
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -300,6 +301,12 @@ def find_rust_library(explicit_path: Optional[str] = None) -> Optional[Path]:
     if explicit_path:
         p = Path(explicit_path)
         return p.resolve() if p.is_file() else None
+
+    env_lib = os.environ.get("NETSNAIL_LIB")
+    if env_lib:
+        p = Path(env_lib)
+        if p.is_file():
+            return p.resolve()
 
     system = platform.system()
     if system == "Windows":

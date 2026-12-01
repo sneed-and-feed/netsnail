@@ -1,15 +1,21 @@
 [package]
 name = "netsnail_rs"
-version = "0.2.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.87"
 authors = ["Noah Cohen"]
 description = "Allocation-free #![no_std] deterministic 128 Hz multiplayer causal twin, sub-tick 30-plate rewind, Morse jitter gate, and Minkowski PVS anti-DMA kernel"
-license = "CC0-1.0"
+repository = "https://github.com/sneed-and-feed/netsnail"
+readme = "../../README.md"
+license.workspace = true
+keywords = ["no-std", "simd", "ffi", "netcode", "wasm"]
+categories = ["no-std", "no-std::no-alloc", "network-programming", "game-development", "simulation"]
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib", "rlib", "staticlib"]
 doctest = false
 
 [features]
 default = []
 std = []
+external-panic-handler = []

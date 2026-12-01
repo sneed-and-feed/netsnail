@@ -19,7 +19,7 @@ from netsnail.network_sim import (
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="netsnail",
-        description="NetSnail v0.2.0 Deterministic 128 Hz Causal Twin & Anti-DMA Red-Team CLI",
+        description="NetSnail v0.2.1 Deterministic 128 Hz Causal Twin & Anti-DMA Red-Team CLI",
     )
     sub = parser.add_subparsers(dest="cmd")
 

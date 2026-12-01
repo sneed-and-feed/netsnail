@@ -9,12 +9,12 @@
 [![WebGL2 + WASM32 Studio](https://img.shields.io/badge/studio-128%20Hz%20WebGL2%20%2B%20WASM32%20%2Bsimd128-blueviolet.svg)](studio/netsnail_portable_studio.html)
 [![License: CC0-1.0](https://img.shields.io/badge/License-CC0--1.0-lightgrey.svg)](LICENSE)
 
-**NetSnail** (`v0.2.0`) is the deterministic 128 Hz multiplayer netcode, `320 KB` sub-tick 30-plate ballistics rewind, 1-bit Amanatides-Woo voxel DDA, causal mutual-occluder cutoff, and anti-DMA observational non-interference spoke of [**Project DarkSnail**](https://github.com/sneed-and-feed/projectdarksnail). It provides an allocation-free `#![no_std]` Rust Quad-SIMD memory arena (`NetTwinArena`, `1,572,864 B`, `align(64)`), stealth C99 ABI headers ([`include/net_twin.h`](include/net_twin.h)), a zero-copy Python `ctypes` FFI and Gilbert-Elliott / `clumsy` red-team fuzzer ([`netsnail/`](netsnail/)), machine-checked Lean 4 proofs ([`formalization/NetSnail.lean`](formalization/NetSnail.lean)), and a zero-install single-file 4-pane WebGL2 + live WASM32 `+simd128` tactical netcode oscilloscope ([`studio/netsnail_portable_studio.html`](studio/netsnail_portable_studio.html)).
+**NetSnail** (`v0.2.0`) is the deterministic 128 Hz multiplayer netcode, `320 KB` sub-tick 30-plate ballistics rewind, 1-bit Amanatides-Woo voxel DDA, causal mutual-occluder cutoff, and anti-DMA observational non-interference spoke of [**Project DarkSnail**](https://github.com/sneed-and-feed/projectdarksnail). It provides an allocation-free `#![no_std]` Rust Quad-SIMD memory arena (`NetTwinArena`, `1,572,864 B`, `align(64)`), standard ANSI C99/C11 ABI headers ([`include/net_twin.h`](include/net_twin.h)), a zero-copy Python `ctypes` FFI and Gilbert-Elliott / `clumsy` red-team fuzzer ([`netsnail/`](netsnail/)), machine-checked Lean 4 proofs ([`formalization/NetSnail.lean`](formalization/NetSnail.lean)), and a zero-install single-file 4-pane WebGL2 + live WASM32 `+simd128` tactical netcode oscilloscope ([`studio/netsnail_portable_studio.html`](studio/netsnail_portable_studio.html)).
 
 - **Repository**: [https://github.com/sneed-and-feed/netsnail](https://github.com/sneed-and-feed/netsnail)
 - **Machine-Checked Foundation**: [`formalization/NetSnail.lean`](formalization/NetSnail.lean) (`421` lines across `6` theorem families, `16` theorems, `0 sorry`, `0` custom axioms)
 - **Architecture & Mathematical Specification**: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-- **Zero-Install WebGL2 + Live WASM32 `+simd128` Workstation**: [`studio/netsnail_portable_studio.html`](studio/netsnail_portable_studio.html) (`298,954 B`, `0` external CDN links)
+- **Zero-Install WebGL2 + Live WASM32 `+simd128` Workstation**: [`studio/netsnail_portable_studio.html`](studio/netsnail_portable_studio.html) (`309,441 B`, `0` external CDN links)
 
 ---
 
@@ -22,7 +22,7 @@
 
 1. **SRAM-Resident `#![no_std]` Static Arena (`1,572,864 B = 1.50 MB`, `align(64)`, `0` Dynamic Allocations)**:
    - `NetTwinArena` packs all 64-player, 64-tick (`500 ms` at `128 Hz`) raid state into 8 cache-line-aligned partitions (`Tier-A + Tier-B = 327,680 B = 320.0 KB` private Cortex-A76 L2 rewind ring; `1.50 MB < 2.0 MB` shared L3 SRAM), enforced identically at compile time in [`include/net_twin.h`](include/net_twin.h), [`rust/netsnail_rs/src/arena.rs`](rust/netsnail_rs/src/arena.rs), [`formalization/NetSnail.lean`](formalization/NetSnail.lean), and [`netsnail/arena.py`](netsnail/arena.py).
-   - Binary import-table and feature audits ([`scripts/verify_zero_alloc.py`](scripts/verify_zero_alloc.py)) confirm **`0` heap allocator imports** in both `netsnail_rs.dll` (`125,440 B`, `26` exports) and `netsnail_rs.wasm` (`111,920 B`, `29` exports, `0` WASM imports, `+simd128` enabled with `905` `0xFD` `v128` opcode bytes), achieving a **`0.01029%` LLd cache miss rate** (`0` L3 capacity evictions over `50,000,000` references) on Broadcom BCM2712 ARM Cortex-A76 hardware.
+   - Binary import-table and feature audits ([`scripts/verify_zero_alloc.py`](scripts/verify_zero_alloc.py)) confirm **`0` heap allocator imports** in both `netsnail_rs.dll` (`26` exports) and `netsnail_rs.wasm` (`27` exports, `0` WASM imports, `+simd128` enabled), achieving a **`0.01029%` LLd cache miss rate** (`0` L3 capacity evictions) in a 50M-reference cache simulation against Broadcom BCM2712 geometry (not measured on physical Raspberry Pi 5 hardware).
 2. **Cross-ISA `0-ULP` Replay Lockstep (`x86_64 AVX2 == Scalar == WASM32 +simd128`) & Pure Reconciliation**:
    - Eliminates `fmod` and hardware FMA contraction via modular `Q15` octant-folded Horner polynomial `sin`/`cos`, balanced pairwise 16-wide SIMD dot-product trees, per-arena SIMD dispatch isolation (`simd_mode_override`), `x86_64` `MXCSR` (`FTZ=0, DAZ=0, RN`) entry guards, 4-plane primal-active collide-and-slide (`n_1 x n_2` crease projection), and closed-form $\mathrm{SO}(3)$ Cayley attitude/lean rotors (`0.000e+00` norm drift).
    - Verified across **`160,000` randomized 64-player chaos player-ticks** (`64` players $\times$ `2,500` ticks, `20,000` shots, `3,931` hits, `496` ricochets, `3,454` penetrations, full `1.50 MB` arena hashed every tick) with **`0` mismatched ticks and `0` bit divergence** (`BLAKE3-256 = 7035c05a12f037135c84c7597219e9aaeaf73ab8054f3936787344509239cb2f` identically on `x86_64 AVX2`, `Scalar`, and `WASM32 +simd128`), while executing pure, idempotent 32-tick `nt_client_reconcile` (with exact zero-stamina preservation via `NT_POSE_HAS_STAMINA`) in **`17.01 us` mean** (`16.10 us` p50, `39.91 us` p99, well below the `< 90.0 us` budget).
@@ -100,7 +100,7 @@ Measured receipts archived in [`results/netsnail_evaluation_summary.json`](resul
 | Zero Dynamic Heap Allocator & `+simd128` Audit | `netsnail_rs.dll` (`125,440 B`) & `netsnail_rs.wasm` (`111,920 B`, `905` `0xFD` SIMD128 bytes): **`0` allocator imports** | `0` `malloc`/`free`/`__rust_alloc` | PASS |
 | Cross-ISA `BLAKE3-256` Chaos (`160,000` player-ticks) | `7035c05a...239cb2f` on `x86_64 AVX2 == Scalar == WASM32 +simd128` (**`0` mismatched ticks, `0-ULP`**) | `0` bit divergence (`64p * 2,500t`) | PASS |
 | Hostile `MXCSR` (`FTZ/DAZ`) FFI Guard (`4,096` player-ticks) | `b32ec18a...3659ea` (`0` mismatches, caller `MXCSR` restored) | `0-ULP` FTZ immunity | PASS |
-| Broadcom BCM2712 Cortex-A76 Cache (`50,000,000` refs) | `L1d = 72.15%`, `L2 = 98.57%`, `L3 = 97.42%`, **`0` L3 evictions**, **`LLd miss = 0.01029%`** | `< 0.100%` LLd miss rate | PASS |
+| Broadcom BCM2712 Geometry Cache Simulation (`50M` refs, not measured on physical Raspberry Pi 5 hardware) | `L1d = 72.15%`, `L2 = 98.57%`, `L3 = 97.42%`, **`0` L3 evictions**, **`LLd miss = 0.01029%`** | `< 0.100%` LLd miss rate | PASS |
 | Lean 4 Formalization (`formalization/NetSnail.lean`) | `421` lines (`< 450`), `16` theorems across `6` families, `0` errors, `0` warnings, `0 sorry`, `0` custom axioms | `0 sorry` & `< 450` LOC | PASS |
 | Automated Test Suites (`cargo test` & `pytest`) | `13 / 13` Rust release + `26 / 26` Python red-team & `v0.2` regression tests passed | `100%` pass | PASS |
 
@@ -118,7 +118,7 @@ netsnail/
 ├── LICENSE                                   # CC0 1.0 Universal public domain dedication
 ├── README.md                                 # Spoke overview & verified benchmark telemetry
 ├── include/
-│   └── net_twin.h                            # Stealth C99/C11 ABI header (v0.2.0) with _Static_assert checks
+│   └── net_twin.h                            # ANSI C99/C11 ABI header (v0.2.0) with _Static_assert checks
 ├── docs/
 │   └── ARCHITECTURE.md                       # 5-layer mathematical & microarchitectural specification
 ├── formalization/

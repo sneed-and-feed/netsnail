@@ -1,19 +1,33 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "netsnail"
-version = "0.2.0"
+version = "0.2.1"
 description = "Deterministic 128 Hz Sub-Tick Multiplayer Netcode, Causal Occluder Rewind & Anti-DMA Minkowski PVS Spoke"
-authors = [{ name = "DarkSnail Research Consortium" }]
+authors = [
+    { name = "Noah Cohen" },
+]
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "CC0-1.0" }
+license = "CC0-1.0"
+license-files = ["LICENSE"]
+keywords = [
+    "lean4",
+    "formal-verification",
+    "no-std",
+    "simd",
+    "ffi",
+    "netcode",
+    "wasm",
+    "deterministic-simulation",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: CC0 1.0 Universal (CC0 1.0) Public Domain Dedication",
+    "Programming Language :: C",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -23,6 +37,7 @@ classifiers = [
     "Programming Language :: Rust",
     "Topic :: Scientific/Engineering :: Mathematics",
     "Topic :: System :: Networking",
+    "Typing :: Typed",
 ]
 dependencies = [
     "numpy>=1.24",
@@ -36,6 +51,8 @@ dev = [
 [project.urls]
 Homepage = "https://github.com/sneed-and-feed/netsnail"
 Repository = "https://github.com/sneed-and-feed/netsnail"
+Documentation = "https://github.com/sneed-and-feed/netsnail"
+Issues = "https://github.com/sneed-and-feed/netsnail/issues"
 
 [project.scripts]
 netsnail = "netsnail.cli:main"
@@ -43,6 +60,9 @@ netsnail = "netsnail.cli:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["netsnail*"]
+
+[tool.setuptools.package-data]
+netsnail = ["py.typed", "*.dll", "*.so", "*.dylib", "*.wasm"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

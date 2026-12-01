@@ -1,23 +1,23 @@
 {
   "schema_version": "1.0.0",
   "verifier": "NetSnail Cross-ISA BLAKE3 Differential Chaos Fuzzer (netsnail/fuzzer.py)",
-  "timestamp_utc": "2026-11-15T15:31:47Z",
+  "timestamp_utc": "2026-12-01T05:45:01Z",
   "seed_hex": "0xd41c5e4120260200",
   "arena_size_bytes": 1572864,
   "num_players": 64,
   "num_ticks": 2500,
   "total_player_ticks": 160000,
   "full_arena_hashed_every_tick": true,
-  "wall_time_sec": 19.2285,
+  "wall_time_sec": 27.8048,
   "artifacts": {
-    "native_library": "C:/Users/x/Documents/antigravity/netsnail/target/release/netsnail_rs.dll",
-    "wasm32_module": "C:/Users/x/Documents/antigravity/netsnail/target/wasm32-unknown-unknown/release/netsnail_rs.wasm"
+    "native_library": "target/release/netsnail_rs.dll",
+    "wasm32_module": "target/wasm32-unknown-unknown/release/netsnail_rs.wasm"
   },
   "backends": {
     "x86_64_simd": {
       "backend": "x86_64_simd",
       "simd_mode_override": 0,
-      "elapsed_sec": 17.2733,
+      "elapsed_sec": 24.5077,
       "num_ticks": 2500,
       "num_players": 64,
       "player_ticks": 160000,
@@ -66,7 +66,7 @@
     "portable_scalar": {
       "backend": "portable_scalar",
       "simd_mode_override": 1,
-      "elapsed_sec": 16.7436,
+      "elapsed_sec": 21.3218,
       "num_ticks": 2500,
       "num_players": 64,
       "player_ticks": 160000,
@@ -114,8 +114,8 @@
     },
     "wasm32": {
       "backend": "wasm32_simd128",
-      "runtime": "node (C:\\Program Files\\nodejs\\node.EXE)",
-      "elapsed_sec": 13.9995,
+      "runtime": "node",
+      "elapsed_sec": 22.2908,
       "num_ticks": 2500,
       "num_players": 64,
       "player_ticks": 160000,
@@ -189,7 +189,7 @@
   },
   "version": "0.2.0",
   "wasm32_simd128_audit": {
-    "wasm_size_bytes": 111920,
+    "wasm_size_bytes": 117169,
     "total_imports": 0,
     "target_features": [
       "+bulk-memory",
@@ -203,6 +203,6 @@
       "+simd128"
     ],
     "simd128_enabled": true,
-    "simd128_0xfd_opcode_bytes": 905
+    "simd128_0xfd_opcode_bytes": 1308
   }
 }

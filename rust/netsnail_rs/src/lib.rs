@@ -43,32 +43,51 @@ use math::{
 use replication::{pack_client_datagram_impl, unpack_client_datagram_impl};
 
 // ============================================================================
-// Zero-Allocation #![no_std] Panic Handler
+// Zero-Allocation #![no_std] Panic Handler & Linker Shims
 // ============================================================================
 
-#[cfg(all(not(feature = "std"), not(test)))]
+#[cfg(all(
+    not(feature = "std"),
+    not(test),
+    not(feature = "external-panic-handler")
+))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("ud2", options(noreturn, nostack, nomem));
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("brk #1", options(noreturn, nostack, nomem));
+    }
     #[cfg(target_arch = "wasm32")]
     {
-        core::arch::wasm32::unreachable()
+        core::arch::wasm32::unreachable();
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        loop {
-            core::hint::spin_loop();
-        }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "wasm32"
+    )))]
+    loop {
+        core::hint::spin_loop();
     }
 }
 
 #[cfg(all(
     not(feature = "std"),
     not(test),
+    not(feature = "external-panic-handler"),
     not(windows),
     not(target_arch = "wasm32")
 ))]
-#[no_mangle]
-pub extern "C" fn rust_eh_personality() {}
+#[export_name = "rust_eh_personality"]
+pub extern "C" fn netsnail_eh_personality() {}
+
+#[cfg(all(not(feature = "std"), not(test), target_vendor = "apple"))]
+#[link(name = "System")]
+extern "C" {}
 
 // ============================================================================
 // Zero-Initialized (.bss) 64-Byte Aligned Static Bridge Buffers
@@ -114,7 +133,7 @@ static GLOBAL_ACOUSTIC_BUF_BSS: AlignedBssBuf<{ 64 * core::mem::size_of::<Acoust
 #[no_mangle]
 pub unsafe extern "C" fn nt_arena_init(arena: *mut NetTwinArena) -> i32 {
     let _mxcsr = MxcsrGuard::enter();
-    if arena.is_null() {
+    if arena.is_null() || ((arena as usize) & (NT_ARENA_ALIGN - 1)) != 0 {
         return -1;
     }
     init_arena_in_place(arena);
@@ -496,10 +515,10 @@ pub unsafe extern "C" fn nt_dot16_pairwise_f32(a: *const f32, b: *const f32) -> 
     if a.is_null() || b.is_null() {
         return f32::from_bits(CANONICAL_NAN_BITS);
     }
-    let a16 = &*(a as *const [f32; 16]);
-    let b16 = &*(b as *const [f32; 16]);
+    let a16 = core::ptr::read_unaligned(a as *const [f32; 16]);
+    let b16 = core::ptr::read_unaligned(b as *const [f32; 16]);
     let force_scalar = GLOBAL_SIMD_OVERRIDE.load(Ordering::Relaxed) != 0;
-    dot16_pairwise_dispatch(a16, b16, force_scalar)
+    dot16_pairwise_dispatch(&a16, &b16, force_scalar)
 }
 
 /// Evaluates the exact `SO(3)` Cayley attitude rotor `R = (I - A)(I + A)^(-1)` and rotates

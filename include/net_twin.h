@@ -81,12 +81,44 @@ extern "C" {
 #define NT_GATE_GLINT_REJECTED         3
 #define NT_GATE_LAG_SWITCH_QUARANTINED 4
 
-#if defined(_MSC_VER)
-#define NT_ALIGN64 __declspec(align(64))
+/* 64-byte cache-line alignment macros for C11, C++11, MSVC, GCC, and Clang */
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+  #define NT_ALIGN64 alignas(64)
+  #define NT_STRUCT_ALIGN64 alignas(64)
+  #define NT_MEMBER_ALIGN64
+#elif defined(_MSC_VER)
+  #define NT_ALIGN64 __declspec(align(64))
+  #define NT_STRUCT_ALIGN64 __declspec(align(64))
+  #define NT_MEMBER_ALIGN64
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+  #define NT_ALIGN64 _Alignas(64)
+  #if defined(__GNUC__) || defined(__clang__)
+    #define NT_STRUCT_ALIGN64 __attribute__((aligned(64)))
+    #define NT_MEMBER_ALIGN64
+  #else
+    #define NT_STRUCT_ALIGN64
+    #define NT_MEMBER_ALIGN64 _Alignas(64)
+  #endif
 #elif defined(__GNUC__) || defined(__clang__)
-#define NT_ALIGN64 __attribute__((aligned(64)))
+  #define NT_ALIGN64 __attribute__((aligned(64)))
+  #define NT_STRUCT_ALIGN64 __attribute__((aligned(64)))
+  #define NT_MEMBER_ALIGN64
 #else
-#define NT_ALIGN64
+  #define NT_ALIGN64
+  #define NT_STRUCT_ALIGN64
+  #define NT_MEMBER_ALIGN64
+#endif
+
+/* Compile-time static assertion helper for C11, C++11, and C99 fallback */
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+  #define NT_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+  #define NT_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#else
+  #define NT_STATIC_ASSERT_JOIN2(a, b) a##b
+  #define NT_STATIC_ASSERT_JOIN(a, b) NT_STATIC_ASSERT_JOIN2(a, b)
+  #define NT_STATIC_ASSERT(cond, msg) \
+      typedef char NT_STATIC_ASSERT_JOIN(nt_static_assert_line_, __LINE__)[(cond) ? 1 : -1]
 #endif
 
 /* ============================================================================
@@ -152,8 +184,8 @@ typedef struct TierACylinder {
 } TierACylinder;
 
 /* 64-byte cache-line-aligned Tier-B pose & 30-zone multi-plate armor state */
-typedef struct NT_ALIGN64 PlayerTickState {
-    float    pos[3];               /* 0..12  */
+typedef struct NT_STRUCT_ALIGN64 PlayerTickState {
+    NT_MEMBER_ALIGN64 float pos[3]; /* 0..12  */
     float    vel[3];               /* 12..24 */
     int16_t  yaw_q15;              /* 24..26 */
     int16_t  pitch_q15;            /* 26..28 */
@@ -170,8 +202,8 @@ typedef struct NT_ALIGN64 PlayerTickState {
 } PlayerTickState;
 
 /* 1024-byte per-player 3-point Morse arrival-jitter & lag-switch gate */
-typedef struct NT_ALIGN64 ClientJitterGate {
-    uint64_t       ack_mask_u64;              /* 0..8     */
+typedef struct NT_STRUCT_ALIGN64 ClientJitterGate {
+    NT_MEMBER_ALIGN64 uint64_t ack_mask_u64;  /* 0..8     */
     uint32_t       latest_cmd_tick;           /* 8..12    */
     uint32_t       last_arrival_server_tick;  /* 12..16   */
     uint32_t       est_rtt_ticks;             /* 16..20   */
@@ -196,8 +228,8 @@ typedef struct NT_ALIGN64 ClientJitterGate {
 } ClientJitterGate;
 
 /* 65536-byte telemetry & arena control header (offset 1,507,328) */
-typedef struct NT_ALIGN64 TelemetryAndHeader {
-    uint32_t server_tick;               /* 0..4    */
+typedef struct NT_STRUCT_ALIGN64 TelemetryAndHeader {
+    NT_MEMBER_ALIGN64 uint32_t server_tick; /* 0..4    */
     uint32_t simd_mode_override;        /* 4..8    : 0=auto SIMD, 1=force scalar */
     uint64_t active_player_mask;        /* 8..16   */
     uint64_t state_digest_u64;          /* 16..24  */
@@ -219,8 +251,8 @@ typedef struct NT_ALIGN64 TelemetryAndHeader {
 } TelemetryAndHeader;
 
 /* Exact 1,572,864-byte (1.50 MB) static arena */
-typedef struct NT_ALIGN64 NetTwinArena {
-    TierACylinder      tier_a_cylinders[NT_RING_TICKS][NT_MAX_PLAYERS];   /* 0..65536           */
+typedef struct NT_STRUCT_ALIGN64 NetTwinArena {
+    NT_MEMBER_ALIGN64 TierACylinder tier_a_cylinders[NT_RING_TICKS][NT_MAX_PLAYERS]; /* 0..65536     */
     PlayerTickState    tier_b_poses_plates[NT_RING_TICKS][NT_MAX_PLAYERS];/* 65536..327680      */
     uint8_t            static_voxel_bvh[NT_SIZE_STATIC_VOXEL_BVH];        /* 327680..589824     */
     ClientJitterGate   client_jitter_gates[NT_MAX_PLAYERS];               /* 589824..655360     */
@@ -230,25 +262,23 @@ typedef struct NT_ALIGN64 NetTwinArena {
     TelemetryAndHeader telemetry_and_header;                              /* 1507328..1572864   */
 } NetTwinArena;
 
-#if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
-_Static_assert(sizeof(ClientInputCmd) == 16, "ClientInputCmd must be 16 bytes");
-_Static_assert(sizeof(HitRecordOut) == 32, "HitRecordOut must be 32 bytes");
-_Static_assert(sizeof(AcousticImpulse) == 12, "AcousticImpulse must be 12 bytes");
-_Static_assert(sizeof(PlayerPoseSnapshot) == 32, "PlayerPoseSnapshot must be 32 bytes");
-_Static_assert(sizeof(TierACylinder) == 16, "TierACylinder must be 16 bytes");
-_Static_assert(sizeof(PlayerTickState) == 64, "PlayerTickState must be 64 bytes");
-_Static_assert(sizeof(ClientJitterGate) == 1024, "ClientJitterGate must be 1024 bytes");
-_Static_assert(sizeof(TelemetryAndHeader) == 65536, "TelemetryAndHeader must be 65536 bytes");
-_Static_assert(sizeof(NetTwinArena) == 1572864, "NetTwinArena must be 1,572,864 bytes");
-_Static_assert(offsetof(NetTwinArena, tier_a_cylinders) == 0, "offset 0 mismatch");
-_Static_assert(offsetof(NetTwinArena, tier_b_poses_plates) == 65536, "offset 65536 mismatch");
-_Static_assert(offsetof(NetTwinArena, static_voxel_bvh) == 327680, "offset 327680 mismatch");
-_Static_assert(offsetof(NetTwinArena, client_jitter_gates) == 589824, "offset 589824 mismatch");
-_Static_assert(offsetof(NetTwinArena, projectiles_acoustic_slab) == 655360, "offset 655360 mismatch");
-_Static_assert(offsetof(NetTwinArena, client_baseline_snapshots) == 720896, "offset 720896 mismatch");
-_Static_assert(offsetof(NetTwinArena, triad_cascade_scratch) == 1245184, "offset 1245184 mismatch");
-_Static_assert(offsetof(NetTwinArena, telemetry_and_header) == 1507328, "offset 1507328 mismatch");
-#endif
+NT_STATIC_ASSERT(sizeof(ClientInputCmd) == 16, "ClientInputCmd must be 16 bytes");
+NT_STATIC_ASSERT(sizeof(HitRecordOut) == 32, "HitRecordOut must be 32 bytes");
+NT_STATIC_ASSERT(sizeof(AcousticImpulse) == 12, "AcousticImpulse must be 12 bytes");
+NT_STATIC_ASSERT(sizeof(PlayerPoseSnapshot) == 32, "PlayerPoseSnapshot must be 32 bytes");
+NT_STATIC_ASSERT(sizeof(TierACylinder) == 16, "TierACylinder must be 16 bytes");
+NT_STATIC_ASSERT(sizeof(PlayerTickState) == 64, "PlayerTickState must be 64 bytes");
+NT_STATIC_ASSERT(sizeof(ClientJitterGate) == 1024, "ClientJitterGate must be 1024 bytes");
+NT_STATIC_ASSERT(sizeof(TelemetryAndHeader) == 65536, "TelemetryAndHeader must be 65536 bytes");
+NT_STATIC_ASSERT(sizeof(NetTwinArena) == 1572864, "NetTwinArena must be 1,572,864 bytes");
+NT_STATIC_ASSERT(offsetof(NetTwinArena, tier_a_cylinders) == 0, "offset 0 mismatch");
+NT_STATIC_ASSERT(offsetof(NetTwinArena, tier_b_poses_plates) == 65536, "offset 65536 mismatch");
+NT_STATIC_ASSERT(offsetof(NetTwinArena, static_voxel_bvh) == 327680, "offset 327680 mismatch");
+NT_STATIC_ASSERT(offsetof(NetTwinArena, client_jitter_gates) == 589824, "offset 589824 mismatch");
+NT_STATIC_ASSERT(offsetof(NetTwinArena, projectiles_acoustic_slab) == 655360, "offset 655360 mismatch");
+NT_STATIC_ASSERT(offsetof(NetTwinArena, client_baseline_snapshots) == 720896, "offset 720896 mismatch");
+NT_STATIC_ASSERT(offsetof(NetTwinArena, triad_cascade_scratch) == 1245184, "offset 1245184 mismatch");
+NT_STATIC_ASSERT(offsetof(NetTwinArena, telemetry_and_header) == 1507328, "offset 1507328 mismatch");
 
 /* ============================================================================
  * Exported C-ABI Functions (Native & wasm32-unknown-unknown)

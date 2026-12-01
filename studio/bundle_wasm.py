@@ -104,7 +104,7 @@ def inspect_wasm_binary(wasm_bytes: bytes) -> dict[str, object]:
         raise RuntimeError(f"Expected 0 WASM imports in zero-alloc #![no_std] module, found: {imports}")
 
     return {
-        "version": "0.2.0",
+        "version": "0.2.1",
         "wasm_size_bytes": len(wasm_bytes),
         "sha256": hashlib.sha256(wasm_bytes).hexdigest(),
         "simd128": bool(has_simd128_feature or v128_prefix_bytes > 0),
