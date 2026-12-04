@@ -2,6 +2,8 @@
 //! Anonymous Portal-Diffracted `AcousticImpulse` Serializer, and `< 1200 B` Modular Baseline-Delta
 //! Bitpacker (`12-14 B` records) with Strict Anti-DMA Observational Non-Interference.
 
+#![forbid(unsafe_code)]
+
 use crate::arena::{
     arena_force_scalar, hash_arena_canonical, AcousticImpulse, NetTwinArena, PlayerTickState,
     QuantizedEntityState, TierACylinder, NT_DT_SEC, NT_MAX_ACOUSTIC_EMITTERS, NT_MAX_PLAYERS,
@@ -20,95 +22,7 @@ pub const FULL_RECORD_BYTES: usize = 14;       // Full baseline-entry state (tag
 pub const ACOUSTIC_RECORD_BYTES: usize = 12;
 pub const TAU_MARGIN_SEC: f32 = 0.016f32;      // 2-tick jitter safety margin (~15.6 ms)
 
-/// 4-wide SIMD / Scalar horizontal distance-squared broadphase helper (`0-ULP` identical across
-/// `x86_64`, `AArch64 NEON`, `WASM32 +simd128`, and `Scalar`).
-#[inline]
-pub fn pvs_horiz_dist2_quad(
-    tx: &[f32; 4],
-    ty: &[f32; 4],
-    ox: f32,
-    oy: f32,
-    force_scalar: bool,
-) -> [f32; 4] {
-    if force_scalar {
-        let dx0 = tx[0] - ox;
-        let dy0 = ty[0] - oy;
-        let dx1 = tx[1] - ox;
-        let dy1 = ty[1] - oy;
-        let dx2 = tx[2] - ox;
-        let dy2 = ty[2] - oy;
-        let dx3 = tx[3] - ox;
-        let dy3 = ty[3] - oy;
-        return [
-            canon_f32(dx0 * dx0 + dy0 * dy0),
-            canon_f32(dx1 * dx1 + dy1 * dy1),
-            canon_f32(dx2 * dx2 + dy2 * dy2),
-            canon_f32(dx3 * dx3 + dy3 * dy3),
-        ];
-    }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        use core::arch::x86_64::*;
-        let vx = _mm_sub_ps(_mm_loadu_ps(tx.as_ptr()), _mm_set1_ps(ox));
-        let vy = _mm_sub_ps(_mm_loadu_ps(ty.as_ptr()), _mm_set1_ps(oy));
-        let sum = _mm_add_ps(_mm_mul_ps(vx, vx), _mm_mul_ps(vy, vy));
-        let mut out = [0.0f32; 4];
-        _mm_storeu_ps(out.as_mut_ptr(), sum);
-        return [
-            canon_f32(out[0]),
-            canon_f32(out[1]),
-            canon_f32(out[2]),
-            canon_f32(out[3]),
-        ];
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use core::arch::aarch64::*;
-        let vx = vsubq_f32(vld1q_f32(tx.as_ptr()), vdupq_n_f32(ox));
-        let vy = vsubq_f32(vld1q_f32(ty.as_ptr()), vdupq_n_f32(oy));
-        let sum = vaddq_f32(vmulq_f32(vx, vx), vmulq_f32(vy, vy));
-        let mut out = [0.0f32; 4];
-        vst1q_f32(out.as_mut_ptr(), sum);
-        return [
-            canon_f32(out[0]),
-            canon_f32(out[1]),
-            canon_f32(out[2]),
-            canon_f32(out[3]),
-        ];
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    unsafe {
-        use core::arch::wasm32::*;
-        let vx = f32x4_sub(v128_load(tx.as_ptr() as *const v128), f32x4_splat(ox));
-        let vy = f32x4_sub(v128_load(ty.as_ptr() as *const v128), f32x4_splat(oy));
-        let sum = f32x4_add(f32x4_mul(vx, vx), f32x4_mul(vy, vy));
-        let mut out = [0.0f32; 4];
-        v128_store(out.as_mut_ptr() as *mut v128, sum);
-        return [
-            canon_f32(out[0]),
-            canon_f32(out[1]),
-            canon_f32(out[2]),
-            canon_f32(out[3]),
-        ];
-    }
-    #[allow(unreachable_code)]
-    {
-        let dx0 = tx[0] - ox;
-        let dy0 = ty[0] - oy;
-        let dx1 = tx[1] - ox;
-        let dy1 = ty[1] - oy;
-        let dx2 = tx[2] - ox;
-        let dy2 = ty[2] - oy;
-        let dx3 = tx[3] - ox;
-        let dy3 = ty[3] - oy;
-        [
-            canon_f32(dx0 * dx0 + dy0 * dy0),
-            canon_f32(dx1 * dx1 + dy1 * dy1),
-            canon_f32(dx2 * dx2 + dy2 * dy2),
-            canon_f32(dx3 * dx3 + dy3 * dy3),
-        ]
-    }
-}
+pub use crate::simd::pvs_horiz_dist2_quad;
 
 #[inline]
 fn crc16_ccitt_bytes(data: &[u8]) -> u16 {

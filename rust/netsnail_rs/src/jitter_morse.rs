@@ -1,6 +1,8 @@
 //! Layer 3a: Circular 32-bit Tick Window (`ZMod 2^32`), 3-Point Discrete Morse
 //! Arrival-Jitter Gate, Acklam `\Phi^{-1}` Pullback, and `H_clock` Lag-Switch Quarantine.
 
+#![forbid(unsafe_code)]
+
 use crate::arena::{
     ClientInputCmd, NetTwinArena, NT_GATE_GLINT_REJECTED,
     NT_GATE_LAG_SWITCH_QUARANTINED, NT_GATE_NOMINAL, NT_GATE_PENDING_IMPULSE,
