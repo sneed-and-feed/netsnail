@@ -3,6 +3,8 @@
 //! 3D Collide-and-Slide (`(\delta v)_n >= 0` + `n_1 x n_2` Crease Slide), Ballistic
 //! Projectile Stepping, and `< 90 us` 32-Tick Client Prediction Reconciliation.
 
+#![forbid(unsafe_code)]
+
 use crate::arena::{
     arena_force_scalar, hash_arena_canonical, ClientInputCmd, NetTwinArena, PlayerPoseSnapshot,
     PlayerTickState, QuantizedEntityState, ServerAcousticEmitter, StaticVoxelBvh, TierACylinder,

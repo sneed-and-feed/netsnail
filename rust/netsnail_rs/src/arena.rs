@@ -423,6 +423,20 @@ const _: () = assert!(offset_of!(NetTwinArena, telemetry_and_header) == 1_507_32
 pub fn hash_arena_canonical(arena: &NetTwinArena) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    const fn fnv_pow(mut base: u64, mut exp: u32) -> u64 {
+        let mut acc: u64 = 1;
+        while exp > 0 {
+            if (exp & 1) != 0 {
+                acc = acc.wrapping_mul(base);
+            }
+            base = base.wrapping_mul(base);
+            exp >>= 1;
+        }
+        acc
+    }
+    const FNV_PRIME_POW_512: u64 = fnv_pow(FNV_PRIME, 512);
+    const FNV_PRIME_POW_32: u64 = fnv_pow(FNV_PRIME, 32);
+    static ZERO_4096: [u8; 4096] = [0u8; 4096];
 
     let base_ptr = (arena as *const NetTwinArena) as *const u8;
     let skip_simd_start = offset_of!(NetTwinArena, telemetry_and_header)
@@ -432,29 +446,90 @@ pub fn hash_arena_canonical(arena: &NetTwinArena) -> u64 {
 
     let mut h: u64 = FNV_OFFSET;
 
-    // Hash 8 bytes per step in little-endian canonical order across the 3 contiguous regions
+    // Hash 8 bytes per step in little-endian canonical order across the 3 contiguous regions.
+    // All 3 region starts (`0`, `1_507_336`, `1_507_352`) are 8-byte aligned inside 64B-aligned `NetTwinArena`.
     let regions: [(usize, usize); 3] = [
         (0, skip_simd_start),
         (skip_simd_start + 4, skip_digest_start),
         (skip_digest_start + 8, NT_ARENA_BYTES),
     ];
 
+    // SAFETY: `arena` is a valid, fully initialized, 64-byte aligned `NetTwinArena` with 0 implicit
+    // padding bytes across all 8 partitions (`NT_ARENA_BYTES == 1_572_864`).
+    let all_bytes: &[u8] = unsafe { core::slice::from_raw_parts(base_ptr, NT_ARENA_BYTES) };
+
     for &(start, end) in &regions {
-        let mut idx = start;
-        while idx + 8 <= end {
-            let word = unsafe {
-                let b = core::slice::from_raw_parts(base_ptr.add(idx), 8);
-                u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            h ^= word;
-            h = h.wrapping_mul(FNV_PRIME);
-            idx += 8;
+        debug_assert_eq!(start % 8, 0);
+        let mut pos = start;
+        // 2-level algebraic zero-block fast path (4096 B = 512 words, 256 B = 32 words):
+        // when `k` consecutive u64 words are 0, `(h ^ 0) * P` repeated `k` times equals `h * P^k (mod 2^64)`.
+        // Every byte is still read and verified initialized by slice equality (`compare_bytes`).
+        while pos + 4096 <= end {
+            if all_bytes[pos..pos + 4096] == ZERO_4096[..] {
+                h = h.wrapping_mul(FNV_PRIME_POW_512);
+                pos += 4096;
+            } else {
+                let block_end = pos + 4096;
+                while pos < block_end {
+                    if all_bytes[pos..pos + 256] == ZERO_4096[..256] {
+                        h = h.wrapping_mul(FNV_PRIME_POW_32);
+                    } else {
+                        // SAFETY: `base_ptr` is 64-byte aligned, `pos % 8 == 0`, `pos + 256 <= NT_ARENA_BYTES`.
+                        let words: &[u64] = unsafe {
+                            core::slice::from_raw_parts(base_ptr.add(pos) as *const u64, 32)
+                        };
+                        let mut i = 0usize;
+                        while i < 32 {
+                            h = (h ^ u64::from_le(words[i])).wrapping_mul(FNV_PRIME);
+                            h = (h ^ u64::from_le(words[i + 1])).wrapping_mul(FNV_PRIME);
+                            h = (h ^ u64::from_le(words[i + 2])).wrapping_mul(FNV_PRIME);
+                            h = (h ^ u64::from_le(words[i + 3])).wrapping_mul(FNV_PRIME);
+                            h = (h ^ u64::from_le(words[i + 4])).wrapping_mul(FNV_PRIME);
+                            h = (h ^ u64::from_le(words[i + 5])).wrapping_mul(FNV_PRIME);
+                            h = (h ^ u64::from_le(words[i + 6])).wrapping_mul(FNV_PRIME);
+                            h = (h ^ u64::from_le(words[i + 7])).wrapping_mul(FNV_PRIME);
+                            i += 8;
+                        }
+                    }
+                    pos += 256;
+                }
+            }
         }
-        while idx < end {
-            let byte = unsafe { *base_ptr.add(idx) } as u64;
-            h ^= byte;
+        while pos + 256 <= end {
+            if all_bytes[pos..pos + 256] == ZERO_4096[..256] {
+                h = h.wrapping_mul(FNV_PRIME_POW_32);
+            } else {
+                // SAFETY: `base_ptr` is 64-byte aligned, `pos % 8 == 0`, `pos + 256 <= NT_ARENA_BYTES`.
+                let words: &[u64] =
+                    unsafe { core::slice::from_raw_parts(base_ptr.add(pos) as *const u64, 32) };
+                let mut i = 0usize;
+                while i < 32 {
+                    h = (h ^ u64::from_le(words[i])).wrapping_mul(FNV_PRIME);
+                    h = (h ^ u64::from_le(words[i + 1])).wrapping_mul(FNV_PRIME);
+                    h = (h ^ u64::from_le(words[i + 2])).wrapping_mul(FNV_PRIME);
+                    h = (h ^ u64::from_le(words[i + 3])).wrapping_mul(FNV_PRIME);
+                    h = (h ^ u64::from_le(words[i + 4])).wrapping_mul(FNV_PRIME);
+                    h = (h ^ u64::from_le(words[i + 5])).wrapping_mul(FNV_PRIME);
+                    h = (h ^ u64::from_le(words[i + 6])).wrapping_mul(FNV_PRIME);
+                    h = (h ^ u64::from_le(words[i + 7])).wrapping_mul(FNV_PRIME);
+                    i += 8;
+                }
+            }
+            pos += 256;
+        }
+        let rem_words = (end - pos) / 8;
+        if rem_words > 0 {
+            // SAFETY: `pos % 8 == 0` and `pos + rem_words * 8 <= end <= NT_ARENA_BYTES`.
+            let words: &[u64] =
+                unsafe { core::slice::from_raw_parts(base_ptr.add(pos) as *const u64, rem_words) };
+            for &w in words {
+                h = (h ^ u64::from_le(w)).wrapping_mul(FNV_PRIME);
+            }
+            pos += rem_words * 8;
+        }
+        for &b in &all_bytes[pos..end] {
+            h ^= b as u64;
             h = h.wrapping_mul(FNV_PRIME);
-            idx += 1;
         }
     }
 

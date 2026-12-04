@@ -1,6 +1,8 @@
 //! Static 1-bit Hard-Cover Voxel Grid (`128x128x16`), Static AABB Brush BVH,
 //! Mutual Occluder Raycaster, Minkowski Reachability PVS, and Portal Acoustic Diffraction.
 
+#![forbid(unsafe_code)]
+
 use crate::arena::{
     BvhNode, PortalAperture, StaticBrushAabb, StaticVoxelBvh, NT_MAX_BRUSHES, NT_MAX_BVH_NODES,
     NT_MAX_PORTALS,
@@ -97,11 +99,32 @@ pub fn add_brush_aabb(
     let z1 = to_vox(clean_max[2] + 1e-3f32, WORLD_MIN_Z, (VOXEL_NZ - 1) as i32);
 
     if clean_max[0] > clean_min[0] && clean_max[1] > clean_min[1] && clean_max[2] > clean_min[2] {
+        // Each `(iz, iy)` row has `VOXEL_NX == 128` bits = 2 contiguous `u64` words.
+        // Rasterize the X span via two precomputed 64-bit masks (bit-identical to per-voxel `set_voxel_bit`).
+        let mask_lo: u64 = if x0 < 64 {
+            let a = x0;
+            let b = x1.min(63);
+            let width = b - a + 1;
+            let bits = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+            bits << a
+        } else {
+            0
+        };
+        let mask_hi: u64 = if x1 >= 64 {
+            let a = x0.saturating_sub(64);
+            let b = x1 - 64;
+            let width = b - a + 1;
+            let bits = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+            bits << a
+        } else {
+            0
+        };
         for iz in z0..=z1 {
+            let z_base = iz * VOXEL_NY;
             for iy in y0..=y1 {
-                for ix in x0..=x1 {
-                    set_voxel_bit(map, ix, iy, iz);
-                }
+                let wbase = (z_base + iy) << 1;
+                map.voxel_bits_u64[wbase] |= mask_lo;
+                map.voxel_bits_u64[wbase + 1] |= mask_hi;
             }
         }
     }

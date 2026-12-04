@@ -3,6 +3,8 @@
 //! 30-Zone Anatomical Multi-Plate Obliquity Ricochet vs Penetration, Mutual Occluder Horizon Cutoff,
 //! and Long-Range (`> 25 m`) / Ricochet Finite-Velocity Ballistic Projectiles.
 
+#![forbid(unsafe_code)]
+
 use crate::arena::{
     arena_force_scalar, hash_arena_canonical, BallisticProjectile, ClientInputCmd, HitRecordOut,
     NetTwinArena, PlayerTickState, NT_DT_SEC, NT_HIT_FLAG_HIT,
@@ -164,71 +166,7 @@ pub fn resolve_30_plate_zone(
     map_hit_to_30_plate_zone(u_z, front_cos, right_cos)
 }
 
-/// 4-wide SIMD / Scalar swept cylinder test returning a 4-bit lane hit mask (`(dx_i^2 + dy_i^2) <= r2_i`)
-/// with strict `0-ULP` parity across `x86_64`, `AArch64 NEON`, `WASM32 +simd128`, and `Scalar`.
-#[inline]
-pub fn sweep_cylinders_quad_mask(
-    dx: &[f32; 4],
-    dy: &[f32; 4],
-    r2: &[f32; 4],
-    force_scalar: bool,
-) -> u8 {
-    if force_scalar {
-        let mut mask = 0u8;
-        for i in 0..4 {
-            let d2 = canon_f32(dx[i] * dx[i] + dy[i] * dy[i]);
-            if d2 <= r2[i] {
-                mask |= 1u8 << i;
-            }
-        }
-        return mask;
-    }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        use core::arch::x86_64::*;
-        let vx = _mm_loadu_ps(dx.as_ptr());
-        let vy = _mm_loadu_ps(dy.as_ptr());
-        let vr2 = _mm_loadu_ps(r2.as_ptr());
-        let d2 = _mm_add_ps(_mm_mul_ps(vx, vx), _mm_mul_ps(vy, vy));
-        let cmp = _mm_cmple_ps(d2, vr2);
-        return (_mm_movemask_ps(cmp) as u8) & 0x0F;
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use core::arch::aarch64::*;
-        let vx = vld1q_f32(dx.as_ptr());
-        let vy = vld1q_f32(dy.as_ptr());
-        let vr2 = vld1q_f32(r2.as_ptr());
-        let d2 = vaddq_f32(vmulq_f32(vx, vx), vmulq_f32(vy, vy));
-        let cmp = vcleq_f32(d2, vr2);
-        let b0 = (vgetq_lane_u32::<0>(cmp) & 1) as u8;
-        let b1 = (vgetq_lane_u32::<1>(cmp) & 1) as u8;
-        let b2 = (vgetq_lane_u32::<2>(cmp) & 1) as u8;
-        let b3 = (vgetq_lane_u32::<3>(cmp) & 1) as u8;
-        return b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    unsafe {
-        use core::arch::wasm32::*;
-        let vx = v128_load(dx.as_ptr() as *const v128);
-        let vy = v128_load(dy.as_ptr() as *const v128);
-        let vr2 = v128_load(r2.as_ptr() as *const v128);
-        let d2 = f32x4_add(f32x4_mul(vx, vx), f32x4_mul(vy, vy));
-        let cmp = f32x4_le(d2, vr2);
-        return i32x4_bitmask(cmp) & 0x0F;
-    }
-    #[allow(unreachable_code)]
-    {
-        let mut mask = 0u8;
-        for i in 0..4 {
-            let d2 = canon_f32(dx[i] * dx[i] + dy[i] * dy[i]);
-            if d2 <= r2[i] {
-                mask |= 1u8 << i;
-            }
-        }
-        mask
-    }
-}
+pub use crate::simd::sweep_cylinders_quad_mask;
 
 #[inline]
 fn encode_ignore_vid_pad(ignore_vid: u16) -> [u8; 8] {

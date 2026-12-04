@@ -95,6 +95,40 @@ jobs:
         run: |
           python scripts/verify_zero_alloc.py
 
+  rust-miri-and-pbt:
+    name: Rust Tier 1 Verification (Miri 0-UB & PBT Invariants)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust nightly toolchain with Miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-miri"
+
+      - name: Ensure Miri Component & Sysroot
+        run: |
+          rustup +nightly component add miri rust-src
+          cargo +nightly miri setup
+
+      - name: Run Property-Based Invariant Suite (Debug)
+        run: |
+          cargo +nightly test --manifest-path rust/netsnail_rs/Cargo.toml --test pbt_invariants --verbose
+
+      - name: Run Miri Undefined Behavior Audit (Lib Unit Tests)
+        run: |
+          cargo +nightly miri test --manifest-path rust/netsnail_rs/Cargo.toml --lib --verbose
+
+      - name: Run Miri Undefined Behavior Audit (PBT Invariants)
+        run: |
+          cargo +nightly miri test --manifest-path rust/netsnail_rs/Cargo.toml --test pbt_invariants --verbose
+
   python-ffi-and-pytest:
     name: Python FFI, Cross-ISA Lockstep & BCM2712 (${{ matrix.os }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
