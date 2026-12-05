@@ -1,90 +1,25 @@
 //! Cross-ISA 0-ULP deterministic numerical kernels for NetSnail (`netsnail_rs`).
 //!
-//! Guarantees bit-identical (`0-ULP`) evaluation across:
-//! - `x86_64` (`AVX2` + `SSE2` with sanitized `MXCSR`: `FTZ=0, DAZ=0, RN`)
-//! - `AArch64` (`NEON`)
-//! - `WASM32` (`simd128` and baseline MVP)
-//! - Portable Scalar (`mode = 1` override)
+//! Pure safe-Rust math module (`#![forbid(unsafe_code)]`). Hardware SIMD leaves,
+//! `MxcsrGuard`, and runtime CPUID probes live in [`crate::simd`] and are re-exported here
+//! for backwards API compatibility.
 
-use core::sync::atomic::AtomicU32;
+#![forbid(unsafe_code)]
+
+pub use crate::simd::{
+    dist2_xy_quad_dispatch, dot16_pairwise_dispatch, sqrt_f32_deterministic, MxcsrGuard,
+    GLOBAL_SIMD_OVERRIDE,
+};
 
 #[cfg(target_arch = "x86_64")]
-use core::sync::atomic::{AtomicU8, Ordering};
-
-/// Global SIMD mode fallback (`0 = auto SIMD`, `1 = forced scalar`).
-pub static GLOBAL_SIMD_OVERRIDE: AtomicU32 = AtomicU32::new(0);
+pub use crate::simd::{dot16_pairwise_avx2, dot16_pairwise_sse2, x86_has_avx2};
+#[cfg(target_arch = "aarch64")]
+pub use crate::simd::dot16_pairwise_neon;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub use crate::simd::dot16_pairwise_wasm_simd128;
 
 /// Canonical quiet NaN bit pattern across all ISAs.
 pub const CANONICAL_NAN_BITS: u32 = 0x7fc0_0000;
-
-/// Hardware FPU control-word guard on `x86_64` enforcing IEEE-754 Round-to-Nearest-Even,
-/// `FTZ = 0`, and `DAZ = 0` for strict cross-ISA subnormal determinism.
-#[cfg(target_arch = "x86_64")]
-pub struct MxcsrGuard {
-    saved: u32,
-    modified: bool,
-}
-
-#[cfg(target_arch = "x86_64")]
-impl MxcsrGuard {
-    #[inline(always)]
-    pub fn enter() -> Self {
-        let mut saved: u32 = 0;
-        let mut modified = false;
-        unsafe {
-            core::arch::asm!(
-                "stmxcsr [{}]",
-                in(reg) &mut saved,
-                options(nostack, preserves_flags)
-            );
-            // Mask out FTZ (bit 15 = 0x8000), RC (bits 13..14 = 0x6000 -> 00 RN), DAZ (bit 6 = 0x0040)
-            let clean = saved & !0xE040u32;
-            if clean != saved {
-                core::arch::asm!(
-                    "ldmxcsr [{}]",
-                    in(reg) &clean,
-                    options(nostack, preserves_flags)
-                );
-                modified = true;
-            }
-        }
-        Self { saved, modified }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-impl Drop for MxcsrGuard {
-    #[inline(always)]
-    fn drop(&mut self) {
-        if self.modified {
-            unsafe {
-                let mut cur: u32 = 0;
-                core::arch::asm!(
-                    "stmxcsr [{}]",
-                    in(reg) &mut cur,
-                    options(nostack, preserves_flags)
-                );
-                let restored = (cur & !0xE040u32) | (self.saved & 0xE040u32);
-                core::arch::asm!(
-                    "ldmxcsr [{}]",
-                    in(reg) &restored,
-                    options(nostack, preserves_flags)
-                );
-            }
-        }
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub struct MxcsrGuard;
-
-#[cfg(not(target_arch = "x86_64"))]
-impl MxcsrGuard {
-    #[inline(always)]
-    pub fn enter() -> Self {
-        Self
-    }
-}
 
 /// Canonicalizes `-0.0f32 -> +0.0f32` and all NaN payloads/signs to `0x7fc0_0000`.
 #[inline(always)]
@@ -191,42 +126,6 @@ pub fn sqrt_f32_scalar_exact(x: f32) -> f32 {
         g = 0.5 * (g + xd / g);
     }
     canon_f32(g as f32)
-}
-
-/// Cross-ISA 0-ULP `sqrt(x)` dispatching to hardware IEEE-754 `sqrt` when `simd_override == 0`
-/// and `sqrt_f32_scalar_exact` when `simd_override != 0` (both yield identical bits).
-#[inline]
-pub fn sqrt_f32_deterministic(x: f32, force_scalar: bool) -> f32 {
-    if x.is_nan() || x < 0.0 {
-        return f32::from_bits(CANONICAL_NAN_BITS);
-    }
-    if x == 0.0 {
-        return 0.0f32;
-    }
-    if x.is_infinite() {
-        return f32::INFINITY;
-    }
-    if force_scalar {
-        return sqrt_f32_scalar_exact(x);
-    }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        use core::arch::x86_64::*;
-        return canon_f32(_mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x))));
-    }
-    #[cfg(target_arch = "aarch64")]
-    #[allow(unused_unsafe)]
-    unsafe {
-        use core::arch::aarch64::*;
-        return canon_f32(vgetq_lane_f32::<0>(vsqrtq_f32(vdupq_n_f32(x))));
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use core::arch::wasm32::*;
-        return canon_f32(f32x4_extract_lane::<0>(f32x4_sqrt(f32x4_splat(x))));
-    }
-    #[allow(unreachable_code)]
-    sqrt_f32_scalar_exact(x)
 }
 
 /// Cross-ISA 0-ULP four-quadrant `atan2(y, x)` via octant + half-angle reduction in `f64`
@@ -433,179 +332,6 @@ pub fn dot16_pairwise_scalar(a: &[f32; 16], b: &[f32; 16]) -> f32 {
     canon_f32(s3_0 + s3_1)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "xsave")]
-unsafe fn read_xcr0_u64() -> u64 {
-    core::arch::x86_64::_xgetbv(0)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub fn x86_has_avx2() -> bool {
-    static CACHED: AtomicU8 = AtomicU8::new(0);
-    let cur = CACHED.load(Ordering::Relaxed);
-    if cur != 0 {
-        return cur == 2;
-    }
-    let has = unsafe {
-        let leaf1 = core::arch::x86_64::__cpuid(1);
-        let osxsave = (leaf1.ecx & (1 << 27)) != 0;
-        let avx = (leaf1.ecx & (1 << 28)) != 0;
-        if osxsave && avx && (read_xcr0_u64() & 0x6) == 0x6 {
-            let leaf7 = core::arch::x86_64::__cpuid_count(7, 0);
-            (leaf7.ebx & (1 << 5)) != 0
-        } else {
-            false
-        }
-    };
-    CACHED.store(if has { 2 } else { 1 }, Ordering::Relaxed);
-    has
-}
-
-/// AVX2 16-lane balanced pairwise dot product (`0-ULP` identical to scalar tree).
-///
-/// # Safety
-/// Caller must verify `x86_has_avx2()` is `true` before invoking.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-pub unsafe fn dot16_pairwise_avx2(a: &[f32; 16], b: &[f32; 16]) -> f32 {
-    use core::arch::x86_64::*;
-    let p_lo = _mm256_mul_ps(_mm256_loadu_ps(a.as_ptr()), _mm256_loadu_ps(b.as_ptr()));
-    let p_hi = _mm256_mul_ps(
-        _mm256_loadu_ps(a.as_ptr().add(8)),
-        _mm256_loadu_ps(b.as_ptr().add(8)),
-    );
-    // Lower 128 lane: [p0+p1, p2+p3, p8+p9, p10+p11] = [s1_0, s1_1, s1_4, s1_5]
-    // Upper 128 lane: [p4+p5, p6+p7, p12+p13, p14+p15] = [s1_2, s1_3, s1_6, s1_7]
-    let h1 = _mm256_hadd_ps(p_lo, p_hi);
-    let lo128 = _mm256_castps256_ps128(h1);
-    let hi128 = _mm256_extractf128_ps(h1, 1);
-    // q = [s1_0+s1_1, s1_4+s1_5, s1_2+s1_3, s1_6+s1_7] = [s2_0, s2_2, s2_1, s2_3]
-    let q = _mm_hadd_ps(lo128, hi128);
-    let q_hi = _mm_movehl_ps(q, q); // [s2_1, s2_3, _, _]
-    let s3 = _mm_add_ps(q, q_hi);   // [s2_0+s2_1, s2_2+s2_3, _, _] = [s3_0, s3_1, _, _]
-    let s3_1 = _mm_shuffle_ps(s3, s3, 1);
-    canon_f32(_mm_cvtss_f32(_mm_add_ss(s3, s3_1)))
-}
-
-/// SSE2 16-lane balanced pairwise dot product (`0-ULP` identical to scalar tree).
-///
-/// # Safety
-/// Baseline `x86_64` target guarantees SSE2 availability.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub unsafe fn dot16_pairwise_sse2(a: &[f32; 16], b: &[f32; 16]) -> f32 {
-    use core::arch::x86_64::*;
-    let p0 = _mm_mul_ps(_mm_loadu_ps(a.as_ptr()), _mm_loadu_ps(b.as_ptr()));
-    let p1 = _mm_mul_ps(_mm_loadu_ps(a.as_ptr().add(4)), _mm_loadu_ps(b.as_ptr().add(4)));
-    let p2 = _mm_mul_ps(_mm_loadu_ps(a.as_ptr().add(8)), _mm_loadu_ps(b.as_ptr().add(8)));
-    let p3 = _mm_mul_ps(_mm_loadu_ps(a.as_ptr().add(12)), _mm_loadu_ps(b.as_ptr().add(12)));
-
-    let ev01 = _mm_shuffle_ps(p0, p1, 0b10_00_10_00);
-    let od01 = _mm_shuffle_ps(p0, p1, 0b11_01_11_01);
-    let s1_lo = _mm_add_ps(ev01, od01); // [s1_0, s1_1, s1_2, s1_3]
-
-    let ev23 = _mm_shuffle_ps(p2, p3, 0b10_00_10_00);
-    let od23 = _mm_shuffle_ps(p2, p3, 0b11_01_11_01);
-    let s1_hi = _mm_add_ps(ev23, od23); // [s1_4, s1_5, s1_6, s1_7]
-
-    let ev_s2 = _mm_shuffle_ps(s1_lo, s1_hi, 0b10_00_10_00);
-    let od_s2 = _mm_shuffle_ps(s1_lo, s1_hi, 0b11_01_11_01);
-    let s2 = _mm_add_ps(ev_s2, od_s2); // [s2_0, s2_1, s2_2, s2_3]
-
-    let ev_s3 = _mm_shuffle_ps(s2, s2, 0b10_00_10_00); // [s2_0, s2_2, ...]
-    let od_s3 = _mm_shuffle_ps(s2, s2, 0b11_01_11_01); // [s2_1, s2_3, ...]
-    let s3 = _mm_add_ps(ev_s3, od_s3);                 // [s3_0, s3_1, ...]
-    let s3_1 = _mm_shuffle_ps(s3, s3, 1);
-    canon_f32(_mm_cvtss_f32(_mm_add_ss(s3, s3_1)))
-}
-
-/// AArch64 NEON 16-lane balanced pairwise dot product (`0-ULP` identical to scalar tree).
-///
-/// # Safety
-/// Baseline `aarch64` target guarantees NEON availability.
-#[cfg(target_arch = "aarch64")]
-#[inline]
-pub unsafe fn dot16_pairwise_neon(a: &[f32; 16], b: &[f32; 16]) -> f32 {
-    use core::arch::aarch64::*;
-    let p0 = vmulq_f32(vld1q_f32(a.as_ptr()), vld1q_f32(b.as_ptr()));
-    let p1 = vmulq_f32(vld1q_f32(a.as_ptr().add(4)), vld1q_f32(b.as_ptr().add(4)));
-    let p2 = vmulq_f32(vld1q_f32(a.as_ptr().add(8)), vld1q_f32(b.as_ptr().add(8)));
-    let p3 = vmulq_f32(vld1q_f32(a.as_ptr().add(12)), vld1q_f32(b.as_ptr().add(12)));
-
-    let s1_lo = vpaddq_f32(p0, p1);
-    let s1_hi = vpaddq_f32(p2, p3);
-    let s2 = vpaddq_f32(s1_lo, s1_hi);
-    let s3 = vpaddq_f32(s2, s2);
-    let root = vpaddq_f32(s3, s3);
-    canon_f32(vgetq_lane_f32::<0>(root))
-}
-
-/// WASM32 `simd128` 16-lane balanced pairwise dot product (`0-ULP` identical to scalar tree).
-///
-/// # Safety
-/// Enabled only when compiled with `target_feature = "simd128"`.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline]
-pub unsafe fn dot16_pairwise_wasm_simd128(a: &[f32; 16], b: &[f32; 16]) -> f32 {
-    use core::arch::wasm32::*;
-    let p0 = f32x4_mul(v128_load(a.as_ptr() as *const v128), v128_load(b.as_ptr() as *const v128));
-    let p1 = f32x4_mul(
-        v128_load(a.as_ptr().add(4) as *const v128),
-        v128_load(b.as_ptr().add(4) as *const v128),
-    );
-    let p2 = f32x4_mul(
-        v128_load(a.as_ptr().add(8) as *const v128),
-        v128_load(b.as_ptr().add(8) as *const v128),
-    );
-    let p3 = f32x4_mul(
-        v128_load(a.as_ptr().add(12) as *const v128),
-        v128_load(b.as_ptr().add(12) as *const v128),
-    );
-
-    let s1_lo = f32x4_add(
-        i32x4_shuffle::<0, 2, 4, 6>(p0, p1),
-        i32x4_shuffle::<1, 3, 5, 7>(p0, p1),
-    );
-    let s1_hi = f32x4_add(
-        i32x4_shuffle::<0, 2, 4, 6>(p2, p3),
-        i32x4_shuffle::<1, 3, 5, 7>(p2, p3),
-    );
-    let s2 = f32x4_add(
-        i32x4_shuffle::<0, 2, 4, 6>(s1_lo, s1_hi),
-        i32x4_shuffle::<1, 3, 5, 7>(s1_lo, s1_hi),
-    );
-    let s3_0 = f32x4_extract_lane::<0>(s2) + f32x4_extract_lane::<1>(s2);
-    let s3_1 = f32x4_extract_lane::<2>(s2) + f32x4_extract_lane::<3>(s2);
-    canon_f32(s3_0 + s3_1)
-}
-
-/// Dispatches 16-lane pairwise dot product according to `force_scalar`.
-#[inline]
-pub fn dot16_pairwise_dispatch(a: &[f32; 16], b: &[f32; 16], force_scalar: bool) -> f32 {
-    if force_scalar {
-        return dot16_pairwise_scalar(a, b);
-    }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        if x86_has_avx2() {
-            return dot16_pairwise_avx2(a, b);
-        } else {
-            return dot16_pairwise_sse2(a, b);
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        return dot16_pairwise_neon(a, b);
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    unsafe {
-        return dot16_pairwise_wasm_simd128(a, b);
-    }
-    #[allow(unreachable_code)]
-    dot16_pairwise_scalar(a, b)
-}
-
 // ============================================================================
 // 4-Wide Swept Cylinder Broadphase Ray-Slab Distance Squared (0-ULP Parity)
 // ============================================================================
@@ -623,64 +349,6 @@ pub fn dist2_xy_quad_scalar(
         canon_f32(dx[2] * dx[2] + dy[2] * dy[2]),
         canon_f32(dx[3] * dx[3] + dy[3] * dy[3]),
     ]
-}
-
-#[inline]
-pub fn dist2_xy_quad_dispatch(
-    dx: &[f32; 4],
-    dy: &[f32; 4],
-    force_scalar: bool,
-) -> [f32; 4] {
-    if force_scalar {
-        return dist2_xy_quad_scalar(dx, dy);
-    }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        use core::arch::x86_64::*;
-        let vx = _mm_loadu_ps(dx.as_ptr());
-        let vy = _mm_loadu_ps(dy.as_ptr());
-        let sum = _mm_add_ps(_mm_mul_ps(vx, vx), _mm_mul_ps(vy, vy));
-        let mut out = [0.0f32; 4];
-        _mm_storeu_ps(out.as_mut_ptr(), sum);
-        return [
-            canon_f32(out[0]),
-            canon_f32(out[1]),
-            canon_f32(out[2]),
-            canon_f32(out[3]),
-        ];
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use core::arch::aarch64::*;
-        let vx = vld1q_f32(dx.as_ptr());
-        let vy = vld1q_f32(dy.as_ptr());
-        let sum = vaddq_f32(vmulq_f32(vx, vx), vmulq_f32(vy, vy));
-        let mut out = [0.0f32; 4];
-        vst1q_f32(out.as_mut_ptr(), sum);
-        return [
-            canon_f32(out[0]),
-            canon_f32(out[1]),
-            canon_f32(out[2]),
-            canon_f32(out[3]),
-        ];
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    unsafe {
-        use core::arch::wasm32::*;
-        let vx = v128_load(dx.as_ptr() as *const v128);
-        let vy = v128_load(dy.as_ptr() as *const v128);
-        let sum = f32x4_add(f32x4_mul(vx, vx), f32x4_mul(vy, vy));
-        let mut out = [0.0f32; 4];
-        v128_store(out.as_mut_ptr() as *mut v128, sum);
-        return [
-            canon_f32(out[0]),
-            canon_f32(out[1]),
-            canon_f32(out[2]),
-            canon_f32(out[3]),
-        ];
-    }
-    #[allow(unreachable_code)]
-    dist2_xy_quad_scalar(dx, dy)
 }
 
 // ============================================================================

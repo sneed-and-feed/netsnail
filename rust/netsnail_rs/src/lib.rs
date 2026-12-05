@@ -16,6 +16,8 @@ pub mod kinematics;
 pub mod map_bvh;
 pub mod math;
 pub mod replication;
+pub mod safe_core;
+mod simd;
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::Ordering;
@@ -27,20 +29,11 @@ pub use arena::{
     NT_STANCE_MASK_7BIT, NT_TICK_HZ, NT_WASM_MTU_BUF_BYTES,
 };
 
-use arena::{hash_arena_canonical, init_arena_in_place, QuantizedEntityState, NT_STANCE_ACTIVE, NT_STANCE_GROUNDED};
-use ballistics::{default_plate_material_bits_u64, resolve_subtick_fire_impl, DEFAULT_INTACT_PLATE_MASK};
-use jitter_morse::ingest_client_cmd_impl;
-use kinematics::{
-    client_reconcile_impl, push_server_acoustic_emitter, quantize_player_state,
-    state_to_pose_snapshot, step_arena_kinematics,
-};
-use map_bvh::populate_default_raid_map;
+use arena::init_arena_in_place;
 use math::{
-    atan2_f32_deterministic, canon_f32, cayley_rotor_so3_eval, cos_q15_deterministic,
-    dot16_pairwise_dispatch, sin_q15_deterministic, sqrt_f32_deterministic, MxcsrGuard,
-    CANONICAL_NAN_BITS, GLOBAL_SIMD_OVERRIDE,
+    atan2_f32_deterministic, cos_q15_deterministic, sin_q15_deterministic, sqrt_f32_deterministic,
+    MxcsrGuard, CANONICAL_NAN_BITS, GLOBAL_SIMD_OVERRIDE,
 };
-use replication::{pack_client_datagram_impl, unpack_client_datagram_impl};
 
 // ============================================================================
 // Zero-Allocation #![no_std] Panic Handler & Linker Shims
@@ -123,6 +116,28 @@ static GLOBAL_ACOUSTIC_BUF_BSS: AlignedBssBuf<{ 64 * core::mem::size_of::<Acoust
     ));
 
 // ============================================================================
+// FFI Defensive Boundary Helpers
+// ============================================================================
+
+#[inline(always)]
+fn byte_ranges_overlap(a_addr: usize, a_bytes: usize, b_addr: usize, b_bytes: usize) -> bool {
+    if a_bytes == 0 || b_bytes == 0 {
+        return false;
+    }
+    a_addr < b_addr.saturating_add(b_bytes) && b_addr < a_addr.saturating_add(a_bytes)
+}
+
+#[inline(always)]
+fn ptr_aligned_or_null<T>(ptr: *const T) -> bool {
+    ptr.is_null() || ptr.is_aligned()
+}
+
+#[inline(always)]
+fn ptr_mut_aligned_or_null<T>(ptr: *mut T) -> bool {
+    ptr.is_null() || ptr.is_aligned()
+}
+
+// ============================================================================
 // Exported C-ABI Entry Points (Native & wasm32-unknown-unknown)
 // ============================================================================
 
@@ -133,7 +148,7 @@ static GLOBAL_ACOUSTIC_BUF_BSS: AlignedBssBuf<{ 64 * core::mem::size_of::<Acoust
 #[no_mangle]
 pub unsafe extern "C" fn nt_arena_init(arena: *mut NetTwinArena) -> i32 {
     let _mxcsr = MxcsrGuard::enter();
-    if arena.is_null() || ((arena as usize) & (NT_ARENA_ALIGN - 1)) != 0 {
+    if arena.is_null() || !arena.is_aligned() {
         return -1;
     }
     init_arena_in_place(arena);
@@ -147,7 +162,7 @@ pub unsafe extern "C" fn nt_arena_init(arena: *mut NetTwinArena) -> i32 {
 /// When `arena` is null, updates `GLOBAL_SIMD_OVERRIDE` for standalone Tier-0 primitives.
 ///
 /// # Safety
-/// If non-null, `arena` must point to a valid `NetTwinArena`.
+/// If non-null, `arena` must point to a valid, 64-byte-aligned `NetTwinArena`.
 #[no_mangle]
 pub unsafe extern "C" fn nt_set_simd_backend_override(
     arena: *mut NetTwinArena,
@@ -159,6 +174,9 @@ pub unsafe extern "C" fn nt_set_simd_backend_override(
         GLOBAL_SIMD_OVERRIDE.store(norm_mode, Ordering::Relaxed);
         return 0;
     }
+    if !arena.is_aligned() {
+        return -1;
+    }
     (*arena).telemetry_and_header.simd_mode_override = norm_mode;
     0
 }
@@ -167,23 +185,20 @@ pub unsafe extern "C" fn nt_set_simd_backend_override(
 /// with the default tactical multi-room raid hallway and central concrete pillar.
 ///
 /// # Safety
-/// `arena` must point to a valid `NetTwinArena` (or null).
+/// `arena` must point to a valid, 64-byte-aligned `NetTwinArena` (or null).
 #[no_mangle]
 pub unsafe extern "C" fn nt_load_default_raid_map(arena: *mut NetTwinArena) -> i32 {
     let _mxcsr = MxcsrGuard::enter();
-    if arena.is_null() {
+    if arena.is_null() || !arena.is_aligned() {
         return -1;
     }
-    let a = &mut *arena;
-    populate_default_raid_map(&mut a.static_voxel_bvh);
-    a.telemetry_and_header.state_digest_u64 = hash_arena_canonical(a);
-    0
+    safe_core::load_default_raid_map(&mut *arena)
 }
 
 /// Spawns `player_id` (`0..63`) at `(x, y, z)` with `yaw_q15` and full 30-zone multi-plate armor.
 ///
 /// # Safety
-/// `arena` must point to a valid `NetTwinArena` (or null).
+/// `arena` must point to a valid, 64-byte-aligned `NetTwinArena` (or null).
 #[no_mangle]
 pub unsafe extern "C" fn nt_spawn_player(
     arena: *mut NetTwinArena,
@@ -194,53 +209,16 @@ pub unsafe extern "C" fn nt_spawn_player(
     yaw_q15: i16,
 ) -> i32 {
     let _mxcsr = MxcsrGuard::enter();
-    if arena.is_null() || (player_id as usize) >= NT_MAX_PLAYERS {
+    if arena.is_null() || !arena.is_aligned() {
         return -1;
     }
-    let a = &mut *arena;
-    let pid = player_id as usize;
-    let cur_slot = (a.telemetry_and_header.server_tick as usize) & 63;
-
-    let clean_x = canon_f32(x);
-    let clean_y = canon_f32(y);
-    let clean_z = canon_f32(z.max(0.0f32));
-
-    let pstate = PlayerTickState {
-        pos: [clean_x, clean_y, clean_z],
-        vel: [0.0f32; 3],
-        yaw_q15,
-        pitch_q15: 0,
-        lean_q15: 0,
-        stance_flags: NT_STANCE_ACTIVE | NT_STANCE_GROUNDED,
-        cayley_gen_q15: [0; 3],
-        stamina_q15: 32767,
-        health_q8: 25600, // 100.0 HP in Q8.8
-        team_id: (pid & 1) as u8,
-        weapon_id: 0,
-        plate_intact_mask: DEFAULT_INTACT_PLATE_MASK,
-        plate_material_bits: default_plate_material_bits_u64(),
-        plate_hp_pools_q8: [12800, 20480, 17920, 10240], // Helmet 50, Front 80, Back/Side 70, Limb 40
-    };
-    let cyl = TierACylinder {
-        x: clean_x,
-        y: clean_y,
-        z_base: clean_z,
-        rad_height: TierACylinder::pack_rad_height(350, 1800),
-    };
-    let qstate: QuantizedEntityState = quantize_player_state(&pstate);
-
-    a.tier_b_poses_plates[cur_slot][pid] = pstate;
-    a.tier_a_cylinders[cur_slot][pid] = cyl;
-    a.client_baseline_snapshots.quantized_ring[cur_slot][pid] = qstate;
-    a.telemetry_and_header.active_player_mask |= 1u64 << pid;
-    a.telemetry_and_header.state_digest_u64 = hash_arena_canonical(a);
-    0
+    safe_core::spawn_player(&mut *arena, player_id, x, y, z, yaw_q15)
 }
 
 /// Reads the authoritative current `PlayerPoseSnapshot` (`32 B`) for `player_id` (`0..63`).
 ///
 /// # Safety
-/// `arena` and `out_pose` must be valid pointers (or null).
+/// `arena` (64B-aligned) and `out_pose` (4B-aligned) must be valid pointers (or null).
 #[no_mangle]
 pub unsafe extern "C" fn nt_get_player_pose(
     arena: *const NetTwinArena,
@@ -248,24 +226,23 @@ pub unsafe extern "C" fn nt_get_player_pose(
     out_pose: *mut PlayerPoseSnapshot,
 ) -> i32 {
     let _mxcsr = MxcsrGuard::enter();
-    if arena.is_null() || out_pose.is_null() || (player_id as usize) >= NT_MAX_PLAYERS {
+    if arena.is_null() || !arena.is_aligned() || out_pose.is_null() || !out_pose.is_aligned() {
         return -1;
     }
-    let a = &*arena;
-    let pid = player_id as usize;
-    let cur_slot = (a.telemetry_and_header.server_tick as usize) & 63;
-    if (a.telemetry_and_header.active_player_mask & (1u64 << pid)) == 0 {
-        *out_pose = PlayerPoseSnapshot::default();
-        return 0;
+    let pose_res = safe_core::get_player_pose(&*arena, player_id);
+    match pose_res {
+        Ok(pose) => {
+            *out_pose = pose;
+            0
+        }
+        Err(rc) => rc,
     }
-    *out_pose = state_to_pose_snapshot(&a.tier_b_poses_plates[cur_slot][pid]);
-    0
 }
 
 /// Explicitly sets estimated RTT in 128 Hz ticks for `player_id` (`0..63`).
 ///
 /// # Safety
-/// `arena` must point to a valid `NetTwinArena` (or null).
+/// `arena` must point to a valid, 64-byte-aligned `NetTwinArena` (or null).
 #[no_mangle]
 pub unsafe extern "C" fn nt_set_player_rtt_ticks(
     arena: *mut NetTwinArena,
@@ -273,27 +250,16 @@ pub unsafe extern "C" fn nt_set_player_rtt_ticks(
     rtt_ticks: u32,
 ) -> i32 {
     let _mxcsr = MxcsrGuard::enter();
-    if arena.is_null() || (player_id as usize) >= NT_MAX_PLAYERS {
+    if arena.is_null() || !arena.is_aligned() {
         return -1;
     }
-    let a = &mut *arena;
-    let pid = player_id as usize;
-    let clamped = rtt_ticks.clamp(1, 64);
-    let g = &mut a.client_jitter_gates[pid];
-    g.est_rtt_ticks = clamped;
-    g.clamped_rewind_max_ticks = jitter_morse::compute_effective_rewind_ticks(
-        clamped,
-        g.morse_impulse_last,
-        g.quarantine_ticks_remaining > 0,
-        32,
-    );
-    0
+    safe_core::set_player_rtt_ticks(&mut *arena, player_id, rtt_ticks)
 }
 
 /// Emits a server-side 4-band acoustic event for portal-diffracted anonymous delivery.
 ///
 /// # Safety
-/// `arena` must point to a valid `NetTwinArena`; `band_energy_q8` must point to 4 bytes.
+/// `arena` must point to a valid, 64-byte-aligned `NetTwinArena`; `band_energy_q8` must point to 4 bytes.
 #[no_mangle]
 pub unsafe extern "C" fn nt_emit_acoustic_event(
     arena: *mut NetTwinArena,
@@ -304,24 +270,20 @@ pub unsafe extern "C" fn nt_emit_acoustic_event(
     band_energy_q8: *const u8,
 ) -> i32 {
     let _mxcsr = MxcsrGuard::enter();
-    if arena.is_null() || band_energy_q8.is_null() || (source_player_id as usize) >= NT_MAX_PLAYERS {
+    if arena.is_null() || !arena.is_aligned() || band_energy_q8.is_null() {
         return -1;
     }
-    let bands = [
-        *band_energy_q8,
-        *band_energy_q8.add(1),
-        *band_energy_q8.add(2),
-        *band_energy_q8.add(3),
-    ];
-    push_server_acoustic_emitter(&mut *arena, source_player_id, [x, y, z], 24.0f32, bands);
-    0
+    // Buffer 4 band bytes on stack before mutably borrowing `arena` (aliasing-safe)
+    let mut bands = [0u8; 4];
+    core::ptr::copy_nonoverlapping(band_energy_q8, bands.as_mut_ptr(), 4);
+    safe_core::emit_acoustic_event(&mut *arena, source_player_id, [x, y, z], bands)
 }
 
 /// Ingests a `ClientInputCmd` (`16 B`) through the 3-point discrete Morse arrival-jitter gate,
 /// Acklam `\Phi^{-1}` pullback, and `H_clock` lag-switch quarantine detector.
 ///
 /// # Safety
-/// `arena` and `cmd` must be valid non-null pointers.
+/// `arena` (64B-aligned) and `cmd` (4B-aligned) must be valid non-null pointers.
 #[no_mangle]
 pub unsafe extern "C" fn nt_ingest_client_cmd(
     arena: *mut NetTwinArena,
@@ -329,30 +291,33 @@ pub unsafe extern "C" fn nt_ingest_client_cmd(
     cmd: *const ClientInputCmd,
 ) -> i32 {
     let _mxcsr = MxcsrGuard::enter();
-    if arena.is_null() || cmd.is_null() {
+    if arena.is_null() || !arena.is_aligned() || cmd.is_null() || !cmd.is_aligned() {
         return -1;
     }
-    ingest_client_cmd_impl(&mut *arena, player_id, &*cmd)
+    // Copy 16-byte command before mutably borrowing `arena` (aliasing-safe)
+    let cmd_val = *cmd;
+    safe_core::ingest_client_cmd(&mut *arena, player_id, &cmd_val)
 }
 
 /// Advances the authoritative causal twin by one 128 Hz tick (`dt = 1/128 s`).
 ///
 /// # Safety
-/// `arena` must point to a valid `NetTwinArena`.
+/// `arena` must point to a valid, 64-byte-aligned `NetTwinArena`.
 #[no_mangle]
 pub unsafe extern "C" fn nt_step_kinematics(arena: *mut NetTwinArena) -> i32 {
     let _mxcsr = MxcsrGuard::enter();
-    if arena.is_null() {
+    if arena.is_null() || !arena.is_aligned() {
         return -1;
     }
-    step_arena_kinematics(&mut *arena)
+    safe_core::step_kinematics(&mut *arena)
 }
 
 /// Reconciles local client prediction from `auth_pose` across `num_cmds` unacknowledged inputs.
 ///
 /// # Safety
-/// `arena` and `auth_pose` must be non-null; if `num_cmds > 0`, `pending_cmds` must point to at
-/// least `num_cmds` `ClientInputCmd` elements.
+/// `arena` (64B-aligned) and `auth_pose` (4B-aligned) must be non-null; if `num_cmds > 0`,
+/// `pending_cmds` must be 4B-aligned, non-overlapping with `arena`, and point to at least
+/// `num_cmds` `ClientInputCmd` elements.
 #[no_mangle]
 pub unsafe extern "C" fn nt_client_reconcile(
     arena: *mut NetTwinArena,
@@ -363,30 +328,52 @@ pub unsafe extern "C" fn nt_client_reconcile(
     out_predicted_pose: *mut PlayerPoseSnapshot,
 ) -> i32 {
     let _mxcsr = MxcsrGuard::enter();
-    if arena.is_null() || auth_pose.is_null() || (player_id as usize) >= NT_MAX_PLAYERS {
+    if arena.is_null()
+        || !arena.is_aligned()
+        || auth_pose.is_null()
+        || !auth_pose.is_aligned()
+        || !ptr_mut_aligned_or_null(out_predicted_pose)
+        || (player_id as usize) >= NT_MAX_PLAYERS
+    {
         return -1;
     }
-    if num_cmds > 0 && pending_cmds.is_null() {
+    if num_cmds > 0 && (pending_cmds.is_null() || !pending_cmds.is_aligned()) {
         return -1;
     }
     let n = (num_cmds as usize).min(256);
+    if n > 0 {
+        let cmds_bytes = n * core::mem::size_of::<ClientInputCmd>();
+        if byte_ranges_overlap(arena as usize, NT_ARENA_BYTES, pending_cmds as usize, cmds_bytes) {
+            return -1;
+        }
+    }
+
+    // Copy 32-byte `auth_pose` before creating mutable borrow so `out_predicted_pose == auth_pose` is safe
+    let pose_val = *auth_pose;
     let cmds = if n > 0 {
         core::slice::from_raw_parts(pending_cmds, n)
     } else {
         &[]
     };
-    let pred = client_reconcile_impl(&mut *arena, player_id, &*auth_pose, cmds);
-    if !out_predicted_pose.is_null() {
-        *out_predicted_pose = pred;
+    let result = safe_core::client_reconcile(&mut *arena, player_id, &pose_val, cmds);
+    let _ = cmds;
+
+    match result {
+        Ok(pred) => {
+            if !out_predicted_pose.is_null() {
+                *out_predicted_pose = pred;
+            }
+            0
+        }
+        Err(rc) => rc,
     }
-    0
 }
 
 /// Resolves an authoritative sub-tick shot over the `320 KB` L2 rewind ring with 30-zone plate
 /// obliquity ricochet/penetration and Mutual Occluder Horizon Cutoff.
 ///
 /// # Safety
-/// `arena`, `fire_cmd`, and `out_hit` must be valid non-null pointers.
+/// `arena` (64B-aligned), `fire_cmd` (4B-aligned), and `out_hit` (4B-aligned) must be valid non-null pointers.
 #[no_mangle]
 pub unsafe extern "C" fn nt_resolve_subtick_fire(
     arena: *mut NetTwinArena,
@@ -396,22 +383,31 @@ pub unsafe extern "C" fn nt_resolve_subtick_fire(
 ) -> i32 {
     let _mxcsr = MxcsrGuard::enter();
     if arena.is_null()
+        || !arena.is_aligned()
         || fire_cmd.is_null()
+        || !fire_cmd.is_aligned()
         || out_hit.is_null()
+        || !out_hit.is_aligned()
         || (shooter_id as usize) >= NT_MAX_PLAYERS
     {
         return -1;
     }
-    let rec = resolve_subtick_fire_impl(&mut *arena, shooter_id, &*fire_cmd);
-    *out_hit = rec;
-    0
+    let cmd_val = *fire_cmd;
+    match safe_core::resolve_subtick_fire(&mut *arena, shooter_id, &cmd_val) {
+        Ok(rec) => {
+            *out_hit = rec;
+            0
+        }
+        Err(rc) => rc,
+    }
 }
 
 /// Serializes an observer-filtered `< 1200 B` UDP delta datagram enforcing Minkowski Reachability
 /// PVS and strict byte-for-byte non-interference outside `R_j(dt)`.
 ///
 /// # Safety
-/// `arena` and `out_mtu_buf` must be valid pointers; `out_mtu_buf` must have `max_buf_len` bytes.
+/// `arena` (64B-aligned) and `out_mtu_buf` must be valid, non-overlapping pointers; `out_mtu_buf`
+/// must have `max_buf_len` writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn nt_pack_client_datagram(
     arena: *mut NetTwinArena,
@@ -421,18 +417,28 @@ pub unsafe extern "C" fn nt_pack_client_datagram(
     max_buf_len: u32,
 ) -> i32 {
     let _mxcsr = MxcsrGuard::enter();
-    if arena.is_null() || out_mtu_buf.is_null() || max_buf_len < 16 {
+    if arena.is_null()
+        || !arena.is_aligned()
+        || out_mtu_buf.is_null()
+        || max_buf_len < 16
+        || (max_buf_len as usize) > isize::MAX as usize
+    {
         return -1;
     }
-    let slice = core::slice::from_raw_parts_mut(out_mtu_buf, max_buf_len as usize);
-    pack_client_datagram_impl(&mut *arena, observer_id, baseline_ack_tick, slice)
+    let buf_len = max_buf_len as usize;
+    if byte_ranges_overlap(arena as usize, NT_ARENA_BYTES, out_mtu_buf as usize, buf_len) {
+        return -1;
+    }
+    let slice = core::slice::from_raw_parts_mut(out_mtu_buf, buf_len);
+    safe_core::pack_client_datagram(&mut *arena, observer_id, baseline_ack_tick, slice)
 }
 
 /// Unpacks an incoming UDP datagram into `client_arena`, scrubbing all out-of-cone enemy slots
 /// to `0x00` and extracting optional anonymous `AcousticImpulse` structs.
 ///
 /// # Safety
-/// `client_arena` and `in_mtu_buf` must be valid pointers.
+/// `client_arena` (64B-aligned) and `in_mtu_buf` must be valid, non-overlapping pointers; if
+/// non-null, `out_acoustics` and `out_num_acoustics` must be 4B-aligned and non-overlapping.
 #[no_mangle]
 pub unsafe extern "C" fn nt_unpack_client_datagram(
     client_arena: *mut NetTwinArena,
@@ -443,19 +449,48 @@ pub unsafe extern "C" fn nt_unpack_client_datagram(
     out_num_acoustics: *mut u32,
 ) -> i32 {
     let _mxcsr = MxcsrGuard::enter();
-    if client_arena.is_null() || in_mtu_buf.is_null() || buf_len < 16 {
+    if client_arena.is_null()
+        || !client_arena.is_aligned()
+        || in_mtu_buf.is_null()
+        || buf_len < 16
+        || (buf_len as usize) > isize::MAX as usize
+        || !ptr_mut_aligned_or_null(out_acoustics)
+        || !ptr_mut_aligned_or_null(out_num_acoustics)
+    {
         return -1;
     }
-    let pkt = core::slice::from_raw_parts(in_mtu_buf, buf_len as usize);
-    let ac_opt = if !out_acoustics.is_null() && max_acoustics > 0 {
-        Some(core::slice::from_raw_parts_mut(
-            out_acoustics,
-            max_acoustics as usize,
-        ))
+    let pkt_len = buf_len as usize;
+    let arena_addr = client_arena as usize;
+    let pkt_addr = in_mtu_buf as usize;
+    if byte_ranges_overlap(arena_addr, NT_ARENA_BYTES, pkt_addr, pkt_len) {
+        return -1;
+    }
+
+    let has_ac = !out_acoustics.is_null() && max_acoustics > 0;
+    let ac_len = if has_ac { max_acoustics as usize } else { 0 };
+    if has_ac {
+        let Some(ac_bytes) = ac_len.checked_mul(core::mem::size_of::<AcousticImpulse>()) else {
+            return -1;
+        };
+        if ac_bytes > isize::MAX as usize {
+            return -1;
+        }
+        let ac_addr = out_acoustics as usize;
+        if byte_ranges_overlap(arena_addr, NT_ARENA_BYTES, ac_addr, ac_bytes)
+            || byte_ranges_overlap(pkt_addr, pkt_len, ac_addr, ac_bytes)
+        {
+            return -1;
+        }
+    }
+
+    let pkt = core::slice::from_raw_parts(in_mtu_buf, pkt_len);
+    let ac_opt = if has_ac {
+        Some(core::slice::from_raw_parts_mut(out_acoustics, ac_len))
     } else {
         None
     };
-    let (vis_rc, num_ac) = unpack_client_datagram_impl(&mut *client_arena, pkt, ac_opt);
+    let (vis_rc, num_ac) = safe_core::unpack_client_datagram(&mut *client_arena, pkt, ac_opt);
+    let _ = pkt;
     if !out_num_acoustics.is_null() {
         *out_num_acoustics = num_ac;
     }
@@ -466,14 +501,14 @@ pub unsafe extern "C" fn nt_unpack_client_datagram(
 /// `x86_64 SIMD`, `Scalar`, and `WASM32`).
 ///
 /// # Safety
-/// `arena` must point to a valid `NetTwinArena` (returns `0` if null).
+/// `arena` must point to a valid, 64-byte-aligned `NetTwinArena` (returns `0` if null/misaligned).
 #[no_mangle]
 pub unsafe extern "C" fn nt_hash_arena_deterministic(arena: *const NetTwinArena) -> u64 {
     let _mxcsr = MxcsrGuard::enter();
-    if arena.is_null() {
+    if arena.is_null() || !arena.is_aligned() {
         return 0;
     }
-    hash_arena_canonical(&*arena)
+    safe_core::hash_arena_deterministic(&*arena)
 }
 
 // ============================================================================
@@ -518,14 +553,16 @@ pub unsafe extern "C" fn nt_dot16_pairwise_f32(a: *const f32, b: *const f32) -> 
     let a16 = core::ptr::read_unaligned(a as *const [f32; 16]);
     let b16 = core::ptr::read_unaligned(b as *const [f32; 16]);
     let force_scalar = GLOBAL_SIMD_OVERRIDE.load(Ordering::Relaxed) != 0;
-    dot16_pairwise_dispatch(&a16, &b16, force_scalar)
+    safe_core::dot16_pairwise_f32(&a16, &b16, force_scalar)
 }
 
 /// Evaluates the exact `SO(3)` Cayley attitude rotor `R = (I - A)(I + A)^(-1)` and rotates
 /// optional `v_in_3 -> v_out_3` with `0.000e+00` norm drift polish.
 ///
 /// # Safety
-/// `omega_3` must point to 3 `f32`s; optional `v_in_3`/`v_out_3` to 3 `f32`s; optional `r_out_9` to 9 `f32`s.
+/// `omega_3` must be an aligned pointer to 3 `f32`s; optional `v_in_3`/`v_out_3` must be aligned
+/// pointers to 3 `f32`s (aliasing `v_out_3 == v_in_3` is safe); optional `r_out_9` must be aligned
+/// to 9 `f32`s.
 #[no_mangle]
 pub unsafe extern "C" fn nt_cayley_rotor_so3_f32(
     omega_3: *const f32,
@@ -534,27 +571,36 @@ pub unsafe extern "C" fn nt_cayley_rotor_so3_f32(
     v_out_3: *mut f32,
 ) -> i32 {
     let _mxcsr = MxcsrGuard::enter();
-    if omega_3.is_null() {
+    if omega_3.is_null()
+        || !omega_3.is_aligned()
+        || !ptr_aligned_or_null(v_in_3)
+        || !ptr_mut_aligned_or_null(r_out_9)
+        || !ptr_mut_aligned_or_null(v_out_3)
+    {
         return -1;
     }
-    let w = [*omega_3, *omega_3.add(1), *omega_3.add(2)];
+    let mut w = [0.0f32; 3];
+    core::ptr::copy_nonoverlapping(omega_3, w.as_mut_ptr(), 3);
     let vin = if !v_in_3.is_null() {
-        Some([*v_in_3, *v_in_3.add(1), *v_in_3.add(2)])
+        let mut vb = [0.0f32; 3];
+        core::ptr::copy_nonoverlapping(v_in_3, vb.as_mut_ptr(), 3);
+        Some(vb)
     } else {
         None
     };
-    let (r9, vrot) = cayley_rotor_so3_eval(&w, vin.as_ref());
-    if !r_out_9.is_null() {
-        for i in 0..9 {
-            *r_out_9.add(i) = r9[i];
+
+    match safe_core::cayley_rotor_so3_f32(&w, vin.as_ref()) {
+        Ok((r9, vrot)) => {
+            if !r_out_9.is_null() {
+                core::ptr::copy_nonoverlapping(r9.as_ptr(), r_out_9, 9);
+            }
+            if let (Some(vr), false) = (vrot, v_out_3.is_null()) {
+                core::ptr::copy_nonoverlapping(vr.as_ptr(), v_out_3, 3);
+            }
+            0
         }
+        Err(rc) => rc,
     }
-    if let (Some(vr), false) = (vrot, v_out_3.is_null()) {
-        *v_out_3 = vr[0];
-        *v_out_3.add(1) = vr[1];
-        *v_out_3.add(2) = vr[2];
-    }
-    0
 }
 
 // ============================================================================
@@ -602,7 +648,7 @@ mod tests {
         NT_BTN_CROUCH, NT_BTN_FIRE, NT_BTN_LEAN_L, NT_BTN_LEAN_R, NT_BTN_SPRINT,
         NT_GATE_LAG_SWITCH_QUARANTINED, NT_GATE_NOMINAL, NT_HIT_FLAG_HIT,
         NT_HIT_FLAG_JITTER_QUARANTINE_CLAMPED, NT_HIT_FLAG_OCCLUDER_CUTOFF_REJECTED,
-        NT_HIT_FLAG_PENETRATED, NT_HIT_FLAG_RICOCHET,
+        NT_HIT_FLAG_PENETRATED, NT_HIT_FLAG_RICOCHET, NT_STANCE_ACTIVE, NT_STANCE_GROUNDED,
     };
     use core::mem::{align_of, offset_of, size_of};
     use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -664,8 +710,9 @@ mod tests {
         assert_eq!(nt_cos_q15(16384).to_bits(), 0.0f32.to_bits());
         assert_eq!(nt_cos_q15(-32768).to_bits(), (-1.0f32).to_bits());
 
-        // Verify pythagorean accuracy across all 65,536 modular q15 angles
-        for p in i16::MIN..=i16::MAX {
+        // Verify pythagorean accuracy across all 65,536 modular q15 angles (scaled under Miri)
+        let q15_step: usize = if cfg!(miri) { 512 } else { 1 };
+        for p in (i16::MIN..=i16::MAX).step_by(q15_step) {
             let s = nt_sin_q15(p);
             let c = nt_cos_q15(p);
             let err = (s * s + c * c - 1.0f32).abs();
@@ -678,9 +725,11 @@ mod tests {
         assert_eq!(math::sqrt_f32_deterministic(-0.0f32, false).to_bits(), 0);
         assert_eq!(math::sqrt_f32_deterministic(-1.0f32, false).to_bits(), CANONICAL_NAN_BITS);
         let mut rng: u64 = 0x1234_5678_9abc_def0;
-        for i in 0..50_000u32 {
+        let sqrt_cases: u32 = if cfg!(miri) { 128 } else { 50_000 };
+        let sub_cutoff: u32 = if cfg!(miri) { 32 } else { 2000 };
+        for i in 0..sqrt_cases {
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            let bits = if i < 2000 {
+            let bits = if i < sub_cutoff {
                 // Subnormal stress range
                 (rng as u32) & 0x007f_ffff
             } else {
@@ -693,7 +742,8 @@ mod tests {
         }
 
         // Verify 0-ULP bit identity of dot16_pairwise_f32 across AVX2, SSE2, Scalar, and hostile MXCSR FTZ/DAZ!
-        for case in 0..2_000 {
+        let dot_cases: usize = if cfg!(miri) { 32 } else { 2_000 };
+        for case in 0..dot_cases {
             let mut a = [0.0f32; 16];
             let mut b = [0.0f32; 16];
             for k in 0..16 {
@@ -715,7 +765,7 @@ mod tests {
             let d_auto = math::dot16_pairwise_dispatch(&a, &b, false).to_bits();
             assert_eq!(d_auto, d_scal, "dot16 SIMD vs Scalar mismatch at case {}", case);
 
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
             unsafe {
                 let d_sse2 = math::dot16_pairwise_sse2(&a, &b).to_bits();
                 assert_eq!(d_sse2, d_scal);
@@ -741,7 +791,8 @@ mod tests {
         let mut v = [0.6f32, -0.8f32, 0.5f32];
         let orig_norm = nt_sqrt_f32(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         let mut r9 = [0.0f32; 9];
-        for step in 0..1000 {
+        let cayley_steps: usize = if cfg!(miri) { 16 } else { 1000 };
+        for step in 0..cayley_steps {
             let w = [
                 0.15f32 * ((step as f32) * 0.03f32).sin(),
                 -0.22f32,
@@ -788,7 +839,8 @@ mod tests {
             let mut hit_simd = HitRecordOut::default();
             let mut hit_scal = HitRecordOut::default();
 
-            for tick in 0..10_000u32 {
+            let total_ticks: u32 = if cfg!(miri) { 8 } else { 10_000 };
+            for tick in 0..total_ticks {
                 for pid in 0..8u32 {
                     state_rng = state_rng
                         .wrapping_mul(6364136223846793005)
@@ -821,7 +873,7 @@ mod tests {
                 nt_step_kinematics(arena_simd.ptr);
                 nt_step_kinematics(arena_scal.ptr);
 
-                if (tick & 511) == 511 || tick == 9_999 {
+                if (tick & 511) == 511 || tick + 1 == total_ticks {
                     let h_simd = nt_hash_arena_deterministic(arena_simd.ptr);
                     let h_scal = nt_hash_arena_deterministic(arena_scal.ptr);
                     assert_eq!(
@@ -877,23 +929,31 @@ mod tests {
             }
 
             let mut out_pose = PlayerPoseSnapshot::default();
-            // Warmup
-            for _ in 0..16 {
-                nt_client_reconcile(arena.ptr, 0, &auth_pose, cmds.as_ptr(), 32, &mut out_pose);
-            }
+            if cfg!(miri) {
+                assert_eq!(
+                    nt_client_reconcile(arena.ptr, 0, &auth_pose, cmds.as_ptr(), 32, &mut out_pose),
+                    0
+                );
+                assert!(out_pose.x.is_finite() && out_pose.y.is_finite());
+            } else {
+                // Warmup
+                for _ in 0..16 {
+                    nt_client_reconcile(arena.ptr, 0, &auth_pose, cmds.as_ptr(), 32, &mut out_pose);
+                }
 
-            let runs = 200u32;
-            let t0 = Instant::now();
-            for _ in 0..runs {
-                nt_client_reconcile(arena.ptr, 0, &auth_pose, cmds.as_ptr(), 32, &mut out_pose);
-                core::hint::black_box(&out_pose);
+                let runs = 200u32;
+                let t0 = Instant::now();
+                for _ in 0..runs {
+                    nt_client_reconcile(arena.ptr, 0, &auth_pose, cmds.as_ptr(), 32, &mut out_pose);
+                    core::hint::black_box(&out_pose);
+                }
+                let avg_us = (t0.elapsed().as_secs_f64() * 1e6) / (runs as f64);
+                assert!(
+                    avg_us < 90.0,
+                    "32-tick nt_client_reconcile took {:.2} us (budget < 90.0 us)",
+                    avg_us
+                );
             }
-            let avg_us = (t0.elapsed().as_secs_f64() * 1e6) / (runs as f64);
-            assert!(
-                avg_us < 90.0,
-                "32-tick nt_client_reconcile took {:.2} us (budget < 90.0 us)",
-                avg_us
-            );
         }
     }
 
@@ -1600,8 +1660,10 @@ mod tests {
             let mut rng: u64 = 0x5EED_DDA0_2026_0200;
             let mut hits_verified = 0u32;
             let mut misses_verified = 0u32;
+            let dda_cases: u32 = if cfg!(miri) { 64 } else { 5_000 };
+            let axis_cases: u32 = if cfg!(miri) { 12 } else { 200 };
 
-            for case in 0..5_000u32 {
+            for case in 0..dda_cases {
                 rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 let ox = (((rng & 0xFFFF) as f32) / 65535.0f32) * 60.0f32 - 30.0f32;
                 rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -1610,7 +1672,7 @@ mod tests {
                 let oz = (((rng & 0xFFFF) as f32) / 65535.0f32) * 3.8f32 + 0.05f32;
 
                 rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let (dx, dy, dz) = if case < 200 {
+                let (dx, dy, dz) = if case < axis_cases {
                     // Axis-aligned and grazing cell-boundary stress rays
                     match case % 6 {
                         0 => (1.0f32, 0.0f32, 0.0f32),
@@ -1658,7 +1720,73 @@ mod tests {
                     ),
                 }
             }
-            assert!(hits_verified > 1000 && misses_verified > 500);
+            if cfg!(miri) {
+                assert!(hits_verified > 0 && misses_verified > 0);
+            } else {
+                assert!(hits_verified > 1000 && misses_verified > 500);
+            }
+        }
+    }
+
+    #[test]
+    fn test_ffi_defensive_null_alignment_overlap_and_nan_boundaries() {
+        #[repr(align(64))]
+        struct AlignedScratch([u8; 256]);
+        let arena = OwnedArena::new_initialized();
+        let mut raw = AlignedScratch([0u8; 256]);
+        let base = raw.0.as_mut_ptr();
+        let misaligned_arena = unsafe { base.add(1) as *mut NetTwinArena };
+        let misaligned_f32 = unsafe { base.add(1) as *mut f32 };
+        let misaligned_cmd = unsafe { base.add(1) as *const ClientInputCmd };
+        let misaligned_pose = unsafe { base.add(1) as *mut PlayerPoseSnapshot };
+        let misaligned_hit = unsafe { base.add(1) as *mut HitRecordOut };
+
+        let cmd = ClientInputCmd::default();
+        let mut pose = PlayerPoseSnapshot::default();
+        let mut hit = HitRecordOut::default();
+        let omega = [0.1f32, -0.2, 0.3];
+        let mut v = [1.0f32, 0.0, 0.0];
+
+        unsafe {
+            // Null & misaligned arena pointers rejected cleanly (-1 / 0)
+            assert_eq!(nt_arena_init(core::ptr::null_mut()), -1);
+            assert_eq!(nt_arena_init(misaligned_arena), -1);
+            assert_eq!(nt_set_simd_backend_override(misaligned_arena, 1), -1);
+            assert_eq!(nt_load_default_raid_map(misaligned_arena), -1);
+            assert_eq!(nt_spawn_player(misaligned_arena, 0, 0.0, 0.0, 0.0, 0), -1);
+            assert_eq!(nt_step_kinematics(misaligned_arena), -1);
+            assert_eq!(nt_hash_arena_deterministic(misaligned_arena), 0);
+
+            // Misaligned struct / float pointers rejected cleanly
+            assert_eq!(nt_get_player_pose(arena.ptr, 0, misaligned_pose), -1);
+            assert_eq!(nt_ingest_client_cmd(arena.ptr, 0, misaligned_cmd), -1);
+            assert_eq!(nt_resolve_subtick_fire(arena.ptr, 0, misaligned_cmd, &mut hit), -1);
+            assert_eq!(nt_resolve_subtick_fire(arena.ptr, 0, &cmd, misaligned_hit), -1);
+            assert_eq!(nt_cayley_rotor_so3_f32(misaligned_f32, v.as_ptr(), core::ptr::null_mut(), core::ptr::null_mut()), -1);
+
+            // Non-finite inputs rejected cleanly
+            assert_eq!(nt_spawn_player(arena.ptr, 0, f32::NAN, 0.0, 0.0, 0), -1);
+            assert_eq!(nt_spawn_player(arena.ptr, 0, 0.0, f32::INFINITY, 0.0, 0), -1);
+            assert_eq!(nt_emit_acoustic_event(arena.ptr, 0, f32::NAN, 0.0, 0.0, [1u8; 4].as_ptr()), -1);
+            let bad_omega = [f32::NAN, 0.0, 0.0];
+            let vp = v.as_mut_ptr();
+            assert_eq!(nt_cayley_rotor_so3_f32(bad_omega.as_ptr(), vp as *const f32, core::ptr::null_mut(), vp), -1);
+
+            // Overlapping arena / MTU buffer rejected cleanly
+            let overlap_buf = (arena.ptr as *mut u8).add(64);
+            assert_eq!(nt_pack_client_datagram(arena.ptr, 0, 0, overlap_buf, 1200), -1);
+            assert_eq!(
+                nt_unpack_client_datagram(arena.ptr, overlap_buf as *const u8, 64, core::ptr::null_mut(), 0, core::ptr::null_mut()),
+                -1
+            );
+
+            // In-place aliasing `v_out == v_in` on nt_cayley_rotor_so3_f32 and `out_pose == auth_pose` on nt_client_reconcile
+            let vp = v.as_mut_ptr();
+            assert_eq!(nt_cayley_rotor_so3_f32(omega.as_ptr(), vp as *const f32, core::ptr::null_mut(), vp), 0);
+            assert_eq!(nt_spawn_player(arena.ptr, 0, 0.0, 0.0, 0.0, 0), 0);
+            assert_eq!(nt_get_player_pose(arena.ptr, 0, &mut pose), 0);
+            let pp: *mut PlayerPoseSnapshot = &mut pose;
+            assert_eq!(nt_client_reconcile(arena.ptr, 0, pp as *const PlayerPoseSnapshot, &cmd, 1, pp), 0);
         }
     }
 }
