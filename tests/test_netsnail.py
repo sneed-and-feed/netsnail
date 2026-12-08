@@ -528,7 +528,7 @@ def test_20_bcm2712_cache_residency_and_zero_alloc_binary_audit(tmp_path: Path) 
 # ==============================================================================
 
 def test_v02_delta_lean_vz_stance_multihop_fidelity() -> None:
-    assert netsnail.__version__ == "0.2.1"
+    assert netsnail.__version__ == "0.2.2"
     assert NT_STANCE_MASK_7BIT == 0x007F
     assert NT_POSE_HAS_STAMINA == (1 << 7)
 

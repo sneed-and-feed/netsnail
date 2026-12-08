@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/sneed-and-feed/netsnail/actions/workflows/ci.yml/badge.svg)](https://github.com/sneed-and-feed/netsnail/actions/workflows/ci.yml)
 [![Rust Kernel](https://img.shields.io/badge/rust-%23!%5Bno__std%5D%20arena%20(13%2F13)-brightgreen.svg)](rust/netsnail_rs)
+[![Tier 1 Verified](https://img.shields.io/badge/Tier_1-Miri_0_UB_%7C_12_PBT_%7C_6%2F6_Mutants-00c853.svg?style=flat-square)](rust/netsnail_rs/tests/pbt_invariants.rs)
 [![Cross-ISA Lockstep](https://img.shields.io/badge/x86__64_%3D%3D_Scalar_%3D%3D_WASM32_%2Bsimd128-0--ULP%20%7C%20160k%20player--ticks-brightgreen.svg)](results/cross_isa_lockstep_receipts.json)
 [![Python Tests](https://img.shields.io/badge/pytest-26%2F26%20pass-brightgreen.svg)](tests/test_netsnail.py)
 [![SRAM Footprint](https://img.shields.io/badge/SRAM-1.50%20MB%20%7C%200.01029%25%20LLd%20miss-blue.svg)](results/bcm2712_cache_receipts.json)
@@ -9,7 +10,7 @@
 [![WebGL2 + WASM32 Studio](https://img.shields.io/badge/studio-128%20Hz%20WebGL2%20%2B%20WASM32%20%2Bsimd128-blueviolet.svg)](studio/netsnail_portable_studio.html)
 [![License: CC0-1.0](https://img.shields.io/badge/License-CC0--1.0-lightgrey.svg)](LICENSE)
 
-**NetSnail** (`v0.2.0`) is the deterministic 128 Hz multiplayer netcode, `320 KB` sub-tick 30-plate ballistics rewind, 1-bit Amanatides-Woo voxel DDA, causal mutual-occluder cutoff, and anti-DMA observational non-interference spoke of [**Project DarkSnail**](https://github.com/sneed-and-feed/projectdarksnail). It provides an allocation-free `#![no_std]` Rust Quad-SIMD memory arena (`NetTwinArena`, `1,572,864 B`, `align(64)`), standard ANSI C99/C11 ABI headers ([`include/net_twin.h`](include/net_twin.h)), a zero-copy Python `ctypes` FFI and Gilbert-Elliott / `clumsy` red-team fuzzer ([`netsnail/`](netsnail/)), machine-checked Lean 4 proofs ([`formalization/NetSnail.lean`](formalization/NetSnail.lean)), and a zero-install single-file 4-pane WebGL2 + live WASM32 `+simd128` tactical netcode oscilloscope ([`studio/netsnail_portable_studio.html`](studio/netsnail_portable_studio.html)).
+**NetSnail** (`v0.2.2`) is the deterministic 128 Hz multiplayer netcode, `320 KB` sub-tick 30-plate ballistics rewind, 1-bit Amanatides-Woo voxel DDA, causal mutual-occluder cutoff, and anti-DMA observational non-interference spoke of [**Project DarkSnail**](https://github.com/sneed-and-feed/projectdarksnail). It provides a Tier 1 verified, allocation-free `#![no_std]` Rust Quad-SIMD memory arena (`NetTwinArena`, `1,572,864 B`, `align(64)`, `#![forbid(unsafe_code)]` across all 7 domain modules including `src/safe_core.rs`, isolated `src/simd.rs` leaves, thin defensive C-ABI shims in `src/lib.rs`, `14` lib + `12` Lean-theorem PBT invariants in `tests/pbt_invariants.rs`, Miri `0` UB, `6/6` mutation kill rate, and a parallel `rust-miri-and-pbt` CI gate), standard ANSI C99/C11 ABI headers ([`include/net_twin.h`](include/net_twin.h)), a zero-copy Python `ctypes` FFI and Gilbert-Elliott / `clumsy` red-team fuzzer ([`netsnail/`](netsnail/)), machine-checked Lean 4 proofs ([`formalization/NetSnail.lean`](formalization/NetSnail.lean)), and a zero-install single-file 4-pane WebGL2 + live WASM32 `+simd128` tactical netcode oscilloscope ([`studio/netsnail_portable_studio.html`](studio/netsnail_portable_studio.html)).
 
 - **Repository**: [https://github.com/sneed-and-feed/netsnail](https://github.com/sneed-and-feed/netsnail)
 - **Machine-Checked Foundation**: [`formalization/NetSnail.lean`](formalization/NetSnail.lean) (`421` lines across `6` theorem families, `16` theorems, `0 sorry`, `0` custom axioms)
@@ -113,32 +114,36 @@ netsnail/
 ├── .cargo/
 │   └── config.toml                           # wasm32-unknown-unknown +simd128 target configuration
 ├── Cargo.toml                                # Rust workspace configuration (panic = "abort", LTO)
-├── pyproject.toml                            # Python package & pytest configuration (v0.2.0)
-├── CITATION.cff                              # Citation metadata (v0.2.0)
+├── pyproject.toml                            # Python package & pytest configuration (v0.2.2)
+├── CITATION.cff                              # Citation metadata (v0.2.2)
 ├── LICENSE                                   # CC0 1.0 Universal public domain dedication
 ├── README.md                                 # Spoke overview & verified benchmark telemetry
 ├── include/
-│   └── net_twin.h                            # ANSI C99/C11 ABI header (v0.2.0) with _Static_assert checks
+│   └── net_twin.h                            # ANSI C99/C11 ABI header with _Static_assert checks
 ├── docs/
 │   └── ARCHITECTURE.md                       # 5-layer mathematical & microarchitectural specification
 ├── formalization/
 │   ├── lean-toolchain                        # leanprover/lean4:v4.34.0-rc2
-│   ├── lakefile.lean                         # Lake package configuration (v0.2.0)
+│   ├── lakefile.toml                         # Lake package configuration (v0.2.2)
 │   └── NetSnail.lean                         # 16 machine-checked theorems in 421 LOC across 6 families (0 sorry)
 ├── rust/
 │   └── netsnail_rs/
 │       ├── Cargo.toml                        # #![no_std] cdylib/rlib crate (native + wasm32 +simd128)
-│       └── src/
-│           ├── lib.rs                        # 26 C-ABI exports, per-arena SIMD override, MXCSR & WASM bridge
-│           ├── arena.rs                      # 1,572,864 B NetTwinArena & compile-time offset asserts
-│           ├── math.rs                       # Modular Q15 octant Horner trig, AVX2/NEON/wasm32 v128 & Cayley SO(3)
-│           ├── map_bvh.rs                    # 128x128x16 1-bit voxel grid, Amanatides-Woo 3D-DDA & static BVH
-│           ├── kinematics.rs                 # Swept-capsule slide, >25m/ricochet projectiles & pure 32-tick reconcile
-│           ├── jitter_morse.rs               # 3-point Morse arrival-jitter gate & H_clock clumsy quarantine
-│           ├── ballistics.rs                 # 320 KB sub-tick shortest-arc lerp, 30-plate armor & Occluder Cutoff
-│           └── replication.rs                # Minkowski PVS, 2-tier ZMod delta bitpacker & <1200B MTU guard
+│       ├── src/
+│       │   ├── lib.rs                        # Hardened 26 C-ABI / 27 WASM32 exports & per-arena SIMD override
+│       │   ├── safe_core.rs                  # #![forbid(unsafe_code)] safe domain core (7 forbid modules total)
+│       │   ├── simd.rs                       # Isolated Quad-SIMD leaves (AVX2/NEON/WASM128) & MxcsrGuard
+│       │   ├── arena.rs                      # 1,572,864 B NetTwinArena & compile-time offset asserts
+│       │   ├── math.rs                       # Modular Q15 octant Horner trig & Cayley SO(3) (#![forbid(unsafe_code)])
+│       │   ├── map_bvh.rs                    # 128x128x16 1-bit voxel grid, Amanatides-Woo 3D-DDA & static BVH
+│       │   ├── kinematics.rs                 # Swept-capsule slide, >25m/ricochet projectiles & pure 32-tick reconcile
+│       │   ├── jitter_morse.rs               # 3-point Morse arrival-jitter gate & H_clock clumsy quarantine
+│       │   ├── ballistics.rs                 # 320 KB sub-tick shortest-arc lerp, 30-plate armor & Occluder Cutoff
+│       │   └── replication.rs                # Minkowski PVS, 2-tier ZMod delta bitpacker & <1200B MTU guard
+│       └── tests/
+│           └── pbt_invariants.rs             # 12 Lean-theorem & C-ABI property tests (Miri 0-UB, 6/6 mutants)
 ├── netsnail/
-│   ├── __init__.py                           # Package exports (v0.2.0)
+│   ├── __init__.py                           # Package exports (v0.2.2)
 │   ├── ffi.py                                # Frozen C-ABI structs & bitmask constants
 │   ├── arena.py                              # Zero-copy 64B-aligned ctypes FFI & vectorized BLAKE3-256
 │   ├── network_sim.py                        # Gilbert-Elliott bursty WAN & clumsy lag-switch UDP simulator
@@ -169,7 +174,10 @@ netsnail/
 ### 1. Rust `#![no_std]` Native & `WASM32 +simd128` Kernel
 
 ```bash
-cargo test --release
+# Rust Tier 1 release unit + Lean-theorem PBT suite (14 lib + 12 PBT) & Miri 0-UB check
+cargo test --manifest-path rust/netsnail_rs/Cargo.toml --release
+cargo +nightly miri test --manifest-path rust/netsnail_rs/Cargo.toml --lib
+cargo +nightly miri test --manifest-path rust/netsnail_rs/Cargo.toml --test pbt_invariants
 cargo clippy --release -- -D warnings
 cargo build --release
 cargo build --target wasm32-unknown-unknown --release
@@ -199,7 +207,7 @@ Open [`studio/netsnail_portable_studio.html`](studio/netsnail_portable_studio.ht
   author       = {Cohen, Noah},
   title        = {NetSnail: Deterministic 128 Hz Multiplayer Netcode, Sub-Tick Multi-Plate Rewind, Mutual Occluder Horizon Cutoff and Anti-DMA Minkowski Reachability PVS Spoke},
   year         = {2026},
-  version      = {0.2.0},
+  version      = {0.2.2},
   url          = {https://github.com/sneed-and-feed/netsnail}
 }
 ```
