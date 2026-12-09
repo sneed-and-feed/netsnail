@@ -345,6 +345,14 @@ int32_t  nt_pack_client_datagram(
     uint8_t *out_mtu_buf,
     uint32_t max_buf_len
 );
+int32_t  nt_pack_client_datagram_readonly(
+    const NetTwinArena *arena,
+    uint32_t observer_id,
+    uint32_t baseline_ack_tick,
+    uint8_t *out_mtu_buf,
+    uint32_t max_buf_len,
+    uint64_t *out_vis_mask
+);
 int32_t  nt_unpack_client_datagram(
     NetTwinArena *client_arena,
     const uint8_t *in_mtu_buf,
@@ -354,6 +362,12 @@ int32_t  nt_unpack_client_datagram(
     uint32_t *out_num_acoustics
 );
 uint64_t nt_hash_arena_deterministic(const NetTwinArena *arena);
+
+/* Bridge 3: Clean-Room Skilling (2004) 3D Hilbert Curve Spatial Indexing */
+uint64_t nt_hilbert3d_encode(uint32_t x, uint32_t y, uint32_t z, uint32_t bits);
+int32_t  nt_hilbert3d_decode(uint64_t h, uint32_t bits, uint32_t *out_xyz);
+int32_t  nt_voxel_hilbert3d_index(uint32_t ix, uint32_t iy, uint32_t iz);
+int32_t  nt_voxel_hilbert3d_decode(uint32_t idx, uint32_t *out_xyz);
 
 /* Cross-ISA 0-ULP Tier-0 Numerical Kernels */
 float    nt_sin_q15(int16_t phase_q15);

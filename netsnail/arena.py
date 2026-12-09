@@ -439,6 +439,49 @@ def _bind_c_abi_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.nt_pack_client_datagram.restype = ctypes.c_int32
 
+    if hasattr(lib, "nt_pack_client_datagram_readonly"):
+        lib.nt_pack_client_datagram_readonly.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.nt_pack_client_datagram_readonly.restype = ctypes.c_int32
+
+    if hasattr(lib, "nt_hilbert3d_encode"):
+        lib.nt_hilbert3d_encode.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        lib.nt_hilbert3d_encode.restype = ctypes.c_uint64
+
+    if hasattr(lib, "nt_hilbert3d_decode"):
+        lib.nt_hilbert3d_decode.argtypes = [
+            ctypes.c_uint64,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.nt_hilbert3d_decode.restype = ctypes.c_int32
+
+    if hasattr(lib, "nt_voxel_hilbert3d_index"):
+        lib.nt_voxel_hilbert3d_index.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        lib.nt_voxel_hilbert3d_index.restype = ctypes.c_int32
+
+    if hasattr(lib, "nt_voxel_hilbert3d_decode"):
+        lib.nt_voxel_hilbert3d_decode.argtypes = [
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.nt_voxel_hilbert3d_decode.restype = ctypes.c_int32
+
     lib.nt_unpack_client_datagram.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_uint8),
@@ -957,6 +1000,33 @@ class NetTwinArenaBridge:
         if n_bytes < 0:
             raise RuntimeError(f"nt_pack_client_datagram failed with code {n_bytes}")
         return bytes(memoryview(self._mtu_scratch)[:n_bytes])
+
+    def pack_client_datagram_readonly(
+        self,
+        observer_id: int,
+        baseline_ack_tick: int,
+        max_buf_len: int = NT_MTU_CEILING_BYTES,
+    ) -> Tuple[bytes, int]:
+        """Pure read-only observer datagram packing with zero arena mutation.
+
+        Returns `(datagram_bytes, vis_mask_u64)`. Safe for concurrent multi-observer fan-out.
+        """
+        cap = min(max_buf_len, NT_WASM_MTU_BUF_BYTES)
+        buf = (ctypes.c_uint8 * cap)()
+        vis_mask = ctypes.c_uint64(0)
+        n_bytes = int(
+            self._lib.nt_pack_client_datagram_readonly(
+                self.ptr,
+                ctypes.c_uint32(observer_id),
+                ctypes.c_uint32(baseline_ack_tick),
+                buf,
+                ctypes.c_uint32(cap),
+                ctypes.byref(vis_mask),
+            )
+        )
+        if n_bytes < 0:
+            raise RuntimeError(f"nt_pack_client_datagram_readonly failed with code {n_bytes}")
+        return bytes(memoryview(buf)[:n_bytes]), int(vis_mask.value)
 
     def unpack_client_datagram(
         self,

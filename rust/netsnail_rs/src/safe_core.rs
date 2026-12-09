@@ -22,7 +22,9 @@ use crate::kinematics::{
 };
 use crate::map_bvh::populate_default_raid_map;
 use crate::math::{canon_f32, cayley_rotor_so3_eval};
-use crate::replication::{pack_client_datagram_impl, unpack_client_datagram_impl};
+use crate::replication::{
+    pack_client_datagram_impl, pack_client_datagram_readonly_impl, unpack_client_datagram_impl,
+};
 use crate::simd::dot16_pairwise_dispatch;
 
 // Re-export pure mathematical & domain primitives for direct PBT and Rust callers.
@@ -30,12 +32,17 @@ pub use crate::ballistics::{
     intersect_ray_subtick_capsule, lerp_yaw_q15_shortest, map_hit_to_30_plate_zone,
     resolve_30_plate_zone, weapon_profile,
 };
+pub use crate::hilbert3d::{
+    axes_to_transpose_3d, hilbert2d_decode, hilbert2d_encode, hilbert3d_decode, hilbert3d_encode,
+    transpose_to_axes_3d, voxel_hilbert3d_decode, voxel_hilbert3d_index, HILBERT3D_MAX_BITS,
+};
 pub use crate::jitter_morse::{circular_tick_age, circular_tick_is_newer};
 pub use crate::kinematics::{clip_velocity_plane, collide_and_slide_3d, step_single_player_kinematics};
 pub use crate::map_bvh::{
     add_brush_aabb, add_portal_aperture, compute_anonymous_acoustic_arrival, get_voxel_bit,
-    has_line_of_sight, is_capsule_100pct_occluded, is_reachability_ball_visible,
-    raycast_hard_cover, raycast_hard_cover_bvh, rebuild_static_bvh, safe_inv_dir, set_voxel_bit,
+    get_voxel_bit_hilbert3d, has_line_of_sight, is_capsule_100pct_occluded,
+    is_reachability_ball_visible, pack_voxel_grid_hilbert3d, raycast_hard_cover,
+    raycast_hard_cover_bvh, rebuild_static_bvh, safe_inv_dir, set_voxel_bit,
     voxel_dda_any_occupied,
 };
 pub use crate::math::{
@@ -209,6 +216,20 @@ pub fn pack_client_datagram(
     out_mtu_buf: &mut [u8],
 ) -> i32 {
     pack_client_datagram_impl(arena, observer_id, baseline_ack_tick, out_mtu_buf)
+}
+
+/// Safe Rust read-only entry point for `nt_pack_client_datagram_readonly`.
+/// Operates purely on `&NetTwinArena` with zero mutation (enables parallel multi-core fan-out).
+/// Returns `(packed_bytes, vis_mask)`.
+pub fn pack_client_datagram_readonly(
+    arena: &NetTwinArena,
+    observer_id: u32,
+    baseline_ack_tick: u32,
+    out_mtu_buf: &mut [u8],
+) -> (i32, u64) {
+    let (bytes, vis_mask, _, _) =
+        pack_client_datagram_readonly_impl(arena, observer_id, baseline_ack_tick, out_mtu_buf);
+    (bytes, vis_mask)
 }
 
 /// Safe Rust entry point for `nt_unpack_client_datagram`.

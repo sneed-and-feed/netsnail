@@ -848,3 +848,54 @@ pub fn compute_anonymous_acoustic_arrival(
 
     Some((az_q12, el_q12, out_bands))
 }
+
+/// Packs the `128x128x16` (`262,144`-bit) hard-cover voxel grid into a caller-supplied `4096`-word
+/// (`32 KB`) Hilbert-ordered bitset using Skilling (2004) 3D Hilbert locality
+/// (`8x8` macro-tiles of `16x16x16` 3D Hilbert cubes; 1 `u64` word = 1 `4x4x4` brick,
+/// 1 cache line = 1 `8x8x8` octant).
+///
+/// Preserves `map.voxel_bits_u64` untouched so existing row-major DDA and `0-ULP` lockstep
+/// remain 100% invariant.
+pub fn pack_voxel_grid_hilbert3d(map: &StaticVoxelBvh, out_hilbert_bits: &mut [u64; 4096]) {
+    out_hilbert_bits.fill(0);
+    for iz in 0..VOXEL_NZ {
+        for iy in 0..VOXEL_NY {
+            let row_base = (iz * VOXEL_NY + iy) << 1;
+            let w0 = map.voxel_bits_u64[row_base];
+            let w1 = map.voxel_bits_u64[row_base + 1];
+            if w0 != 0 {
+                let mut rem = w0;
+                while rem != 0 {
+                    let ix = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    if let Some(h) = crate::hilbert3d::voxel_hilbert3d_index(ix, iy, iz) {
+                        out_hilbert_bits[h >> 6] |= 1u64 << (h & 63);
+                    }
+                }
+            }
+            if w1 != 0 {
+                let mut rem = w1;
+                while rem != 0 {
+                    let ix = 64 + (rem.trailing_zeros() as usize);
+                    rem &= rem - 1;
+                    if let Some(h) = crate::hilbert3d::voxel_hilbert3d_index(ix, iy, iz) {
+                        out_hilbert_bits[h >> 6] |= 1u64 << (h & 63);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Queries a single `(ix, iy, iz)` voxel from a Hilbert-packed `128x128x16` bitset produced by
+/// [`pack_voxel_grid_hilbert3d`].
+#[inline]
+pub fn get_voxel_bit_hilbert3d(hilbert_bits: &[u64; 4096], ix: i32, iy: i32, iz: i32) -> bool {
+    if ix < 0 || iy < 0 || iz < 0 {
+        return false;
+    }
+    match crate::hilbert3d::voxel_hilbert3d_index(ix as usize, iy as usize, iz as usize) {
+        Some(h) => ((hilbert_bits[h >> 6] >> (h & 63)) & 1) != 0,
+        None => false,
+    }
+}

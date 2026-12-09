@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "kf_wasm_bridge"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "CC0-1.0"
+description = "Zero-dependency #![no_std] Rust + WASM32 failure-set classifier and intermittent-KF Monte Carlo accelerator bridge (DarkSnail <-> RedWing-Duck/KF-Classification-Application)"
+
+[lib]
+crate-type = ["cdylib", "rlib", "staticlib"]
+doctest = false
+
+[features]
+default = []
+std = []
+external-panic-handler = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

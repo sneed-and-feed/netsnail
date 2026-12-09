@@ -341,6 +341,26 @@ pub struct TelemetryAndHeader {
 }
 
 /// Static 1.50 MB (`1,572,864 B`) 64-byte cache-line aligned deterministic arena.
+///
+/// # Frozen v0.2 Memory Layout & Reserved-Byte Audit
+/// All 8 partition offsets `(0, 65536, 327680, 589824, 655360, 720896, 1245184, 1507328)` and
+/// total size (`1,572,864 B`) are frozen across `include/net_twin.h`, `netsnail/arena.py`,
+/// Lean 4 `NetSnail.lean`, and cross-ISA BCM2712/WASM32 lockstep receipts.
+///
+/// Exact active vs. reserved-byte audit:
+/// - `tier_a_cylinders` (`65,536 B`): `65,536 B` active (`100%`)
+/// - `tier_b_poses_plates` (`262,144 B`): `262,144 B` active (`100%`)
+/// - `static_voxel_bvh` (`262,144 B`): `249,904 B` active + `12,240 B` `StaticMapHeader::reserved`
+/// - `client_jitter_gates` (`65,536 B`): `54,272 B` active + `11,264 B` (`64 x 176 B`) reserved
+/// - `projectiles_acoustic_slab` (`65,536 B`): `32,832 B` active + `32,704 B` `diffraction_scratch`
+/// - `client_baseline_snapshots` (`524,288 B`): `166,976 B` active + `357,312 B` `reserved_slab`
+/// - `triad_cascade_scratch` (`262,144 B`): `262,144 B` reserved `so(16)` / Hilbert scratch slab
+/// - `telemetry_and_header` (`65,536 B`): `80 B` active + `65,456 B` `reserved_tail`
+/// - **Total:** `831,744 B` (`52.9%`) hot active state + `741,120 B` (`47.1%`) frozen reserved/scratch.
+///
+/// To enable lock-free multi-core observer fan-out without copying this `1.50 MB` arena, use
+/// [`crate::safe_core::pack_client_datagram_readonly`] / C-ABI `nt_pack_client_datagram_readonly`
+/// which operates strictly on `&NetTwinArena` (`const NetTwinArena *`) with zero arena mutation.
 #[repr(C, align(64))]
 pub struct NetTwinArena {
     pub tier_a_cylinders: [[TierACylinder; NT_MAX_PLAYERS]; NT_RING_TICKS],   // Offset 0       (65,536 B)

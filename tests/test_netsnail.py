@@ -964,3 +964,50 @@ def test_v02_native_requirement_and_zero_path_leaks() -> None:
             assert leak_re.search(raw) is None, f"Absolute machine path leak found in {jf.name}"
 
 
+def test_bridge3_skilling_hilbert3d_and_readonly_datagram_packing() -> None:
+    lib = load_native_library()
+
+    # 1. Exhaustive Skilling (2004) 3D Hilbert bijectivity & unit-L1 adjacency on bits=3 (512 pts)
+    out_xyz = (ctypes.c_uint32 * 3)()
+    prev = None
+    seen = set()
+    for h in range(512):
+        assert int(lib.nt_hilbert3d_decode(ctypes.c_uint64(h), ctypes.c_uint32(3), out_xyz)) == 0
+        pt = (int(out_xyz[0]), int(out_xyz[1]), int(out_xyz[2]))
+        assert int(lib.nt_hilbert3d_encode(pt[0], pt[1], pt[2], 3)) == h
+        seen.add(pt)
+        if prev is not None:
+            l1 = abs(pt[0] - prev[0]) + abs(pt[1] - prev[1]) + abs(pt[2] - prev[2])
+            assert l1 == 1
+        prev = pt
+    assert len(seen) == 512
+
+    # 2. Compact 128x128x16 voxel Hilbert locality roundtrip
+    for ix, iy, iz in [(0, 0, 0), (15, 15, 15), (64, 33, 7), (127, 127, 15)]:
+        idx = int(lib.nt_voxel_hilbert3d_index(ix, iy, iz))
+        assert 0 <= idx < 128 * 128 * 16
+        assert int(lib.nt_voxel_hilbert3d_decode(idx, out_xyz)) == 0
+        assert (int(out_xyz[0]), int(out_xyz[1]), int(out_xyz[2])) == (ix, iy, iz)
+    assert int(lib.nt_voxel_hilbert3d_index(128, 0, 0)) == -1
+
+    # 3. Read-only datagram packing: zero arena mutation + 100% byte-for-byte parity
+    arena = NetTwinArenaBridge()
+    arena.load_default_raid_map()
+    arena.spawn_player(0, -4.0, 0.0, 0.0, 0)
+    arena.spawn_player(1, -2.0, 0.5, 0.0, 0)
+    arena.spawn_player(2, 12.0, 0.0, 0.0, 0)
+    arena.step_kinematics()
+    arena.emit_acoustic_event(1, -2.0, 0.5, 0.0, (200, 160, 120, 80))
+
+    digest_before = arena.hash_arena_deterministic()
+    blake3_before = arena.canonical_arena_blake3_hex()
+    ro_pkt, vis_mask = arena.pack_client_datagram_readonly(0, 0)
+    assert arena.hash_arena_deterministic() == digest_before
+    assert arena.canonical_arena_blake3_hex() == blake3_before
+    assert (vis_mask & 1) != 0
+
+    rw_pkt = arena.pack_client_datagram(0, 0)
+    assert ro_pkt == rw_pkt
+
+
+

@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "telegraph_wasm"
+version = "0.1.0"
+edition = "2021"
+license = "CC0-1.0"
+description = "Clean-room zero-import 4-export WASM32 Telegraph answer evaluator (memory, alloc, dealloc, rank_answer) with 0-ULP canon_f32 weighted token Jaccard/recall scoring"
+
+[lib]
+name = "telegraph_wasm"
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

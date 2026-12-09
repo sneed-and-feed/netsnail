@@ -11,6 +11,7 @@ extern crate std;
 
 pub mod arena;
 pub mod ballistics;
+pub mod hilbert3d;
 pub mod jitter_morse;
 pub mod kinematics;
 pub mod map_bvh;
@@ -433,6 +434,57 @@ pub unsafe extern "C" fn nt_pack_client_datagram(
     safe_core::pack_client_datagram(&mut *arena, observer_id, baseline_ack_tick, slice)
 }
 
+/// Pure read-only observer datagram serializer operating strictly on `const NetTwinArena *`
+/// with **zero arena mutation** (safe for concurrent lock-free multi-core fan-out).
+///
+/// Produces byte-for-byte identical payloads to `nt_pack_client_datagram` and optionally writes
+/// the 64-bit visible-actor bitmask into `*out_vis_mask` if non-null.
+///
+/// # Safety
+/// `arena` (64B-aligned) and `out_mtu_buf` must be valid, non-overlapping pointers; if non-null,
+/// `out_vis_mask` must be 8B-aligned and non-overlapping with `arena` and `out_mtu_buf`.
+#[no_mangle]
+pub unsafe extern "C" fn nt_pack_client_datagram_readonly(
+    arena: *const NetTwinArena,
+    observer_id: u32,
+    baseline_ack_tick: u32,
+    out_mtu_buf: *mut u8,
+    max_buf_len: u32,
+    out_vis_mask: *mut u64,
+) -> i32 {
+    let _mxcsr = MxcsrGuard::enter();
+    if arena.is_null()
+        || !arena.is_aligned()
+        || out_mtu_buf.is_null()
+        || max_buf_len < 16
+        || (max_buf_len as usize) > isize::MAX as usize
+        || !ptr_mut_aligned_or_null(out_vis_mask)
+    {
+        return -1;
+    }
+    let buf_len = max_buf_len as usize;
+    let arena_addr = arena as usize;
+    let buf_addr = out_mtu_buf as usize;
+    if byte_ranges_overlap(arena_addr, NT_ARENA_BYTES, buf_addr, buf_len) {
+        return -1;
+    }
+    if !out_vis_mask.is_null() {
+        let mask_addr = out_vis_mask as usize;
+        if byte_ranges_overlap(arena_addr, NT_ARENA_BYTES, mask_addr, 8)
+            || byte_ranges_overlap(buf_addr, buf_len, mask_addr, 8)
+        {
+            return -1;
+        }
+    }
+    let slice = core::slice::from_raw_parts_mut(out_mtu_buf, buf_len);
+    let (packed_bytes, vis_mask) =
+        safe_core::pack_client_datagram_readonly(&*arena, observer_id, baseline_ack_tick, slice);
+    if packed_bytes >= 0 && !out_vis_mask.is_null() {
+        *out_vis_mask = vis_mask;
+    }
+    packed_bytes
+}
+
 /// Unpacks an incoming UDP datagram into `client_arena`, scrubbing all out-of-cone enemy slots
 /// to `0x00` and extracting optional anonymous `AcousticImpulse` structs.
 ///
@@ -509,6 +561,65 @@ pub unsafe extern "C" fn nt_hash_arena_deterministic(arena: *const NetTwinArena)
         return 0;
     }
     safe_core::hash_arena_deterministic(&*arena)
+}
+
+// ============================================================================
+// Bridge 3: Clean-Room Skilling (2004) 3D Hilbert Curve C-ABI Exports
+// ============================================================================
+
+/// Encodes `(x, y, z) in [0, 2^bits)^3` into a 64-bit Skilling (2004) 3D Hilbert index (`1..=21` bits).
+#[no_mangle]
+pub extern "C" fn nt_hilbert3d_encode(x: u32, y: u32, z: u32, bits: u32) -> u64 {
+    safe_core::hilbert3d_encode(x, y, z, bits)
+}
+
+/// Decodes a 64-bit Skilling (2004) 3D Hilbert index into `out_xyz[0..3]` (`1..=21` bits).
+/// Returns `0` on success, `-1` on invalid pointer or `bits` outside `1..=21`.
+///
+/// # Safety
+/// `out_xyz` must be a valid, 4-byte-aligned pointer to at least 3 writable `u32` elements.
+#[no_mangle]
+pub unsafe extern "C" fn nt_hilbert3d_decode(h: u64, bits: u32, out_xyz: *mut u32) -> i32 {
+    if out_xyz.is_null()
+        || !out_xyz.is_aligned()
+        || bits == 0
+        || bits > safe_core::HILBERT3D_MAX_BITS
+    {
+        return -1;
+    }
+    let xyz = safe_core::hilbert3d_decode(h, bits);
+    core::ptr::copy_nonoverlapping(xyz.as_ptr(), out_xyz, 3);
+    0
+}
+
+/// Compact bijective 3D Hilbert locality index for `netsnail`'s `128x128x16` voxel grid (`0..262144`).
+/// Returns `-1` if `(ix, iy, iz)` is out of bounds.
+#[no_mangle]
+pub extern "C" fn nt_voxel_hilbert3d_index(ix: u32, iy: u32, iz: u32) -> i32 {
+    match safe_core::voxel_hilbert3d_index(ix as usize, iy as usize, iz as usize) {
+        Some(idx) => idx as i32,
+        None => -1,
+    }
+}
+
+/// Exact inverse of `nt_voxel_hilbert3d_index` mapping `idx in 0..262144` back to `out_xyz[0..3]`.
+/// Returns `0` on success, `-1` on invalid pointer or out-of-range index.
+///
+/// # Safety
+/// `out_xyz` must be a valid, 4-byte-aligned pointer to at least 3 writable `u32` elements.
+#[no_mangle]
+pub unsafe extern "C" fn nt_voxel_hilbert3d_decode(idx: u32, out_xyz: *mut u32) -> i32 {
+    if out_xyz.is_null() || !out_xyz.is_aligned() {
+        return -1;
+    }
+    match safe_core::voxel_hilbert3d_decode(idx as usize) {
+        Some([x, y, z]) => {
+            let out = [x as u32, y as u32, z as u32];
+            core::ptr::copy_nonoverlapping(out.as_ptr(), out_xyz, 3);
+            0
+        }
+        None => -1,
+    }
 }
 
 // ============================================================================
@@ -1787,6 +1898,117 @@ mod tests {
             assert_eq!(nt_get_player_pose(arena.ptr, 0, &mut pose), 0);
             let pp: *mut PlayerPoseSnapshot = &mut pose;
             assert_eq!(nt_client_reconcile(arena.ptr, 0, pp as *const PlayerPoseSnapshot, &cmd, 1, pp), 0);
+        }
+    }
+
+    #[test]
+    fn test_bridge3_skilling_hilbert3d_bijectivity_adjacency_and_voxel_locality() {
+        // Exhaustive bijectivity & strict L1==1 adjacency for bits = 1..=4 (up to 4096 points)
+        for bits in 1u32..=4u32 {
+            let total = 1u64 << (3 * bits);
+            let mut seen = std::vec![false; total as usize];
+            let mut prev: Option<[u32; 3]> = None;
+            for h in 0..total {
+                let pt = safe_core::hilbert3d_decode(h, bits);
+                let h_back = safe_core::hilbert3d_encode(pt[0], pt[1], pt[2], bits);
+                assert_eq!(h_back, h, "roundtrip mismatch at bits={} h={}", bits, h);
+                let side = 1usize << bits;
+                let flat = (pt[2] as usize) * side * side + (pt[1] as usize) * side + (pt[0] as usize);
+                assert!(!seen[flat], "duplicate point at bits={} h={}", bits, h);
+                seen[flat] = true;
+                if let Some(p) = prev {
+                    let l1 = pt[0].abs_diff(p[0]) + pt[1].abs_diff(p[1]) + pt[2].abs_diff(p[2]);
+                    assert_eq!(l1, 1, "non-adjacent Hilbert step at bits={} h={}", bits, h);
+                }
+                prev = Some(pt);
+            }
+            assert!(seen.iter().all(|&v| v));
+        }
+
+        // High-precision roundtrip up to 21 bits per axis (63-bit Hilbert index)
+        for &bits in &[7u32, 10, 16, 21] {
+            let max_coord = (1u32 << bits) - 1;
+            let samples = [
+                [0, 0, 0],
+                [max_coord, 0, max_coord],
+                [max_coord / 3, (2 * max_coord) / 3, max_coord / 5],
+                [max_coord, max_coord, max_coord],
+            ];
+            for pt in samples {
+                let h = safe_core::hilbert3d_encode(pt[0], pt[1], pt[2], bits);
+                assert_eq!(safe_core::hilbert3d_decode(h, bits), pt);
+            }
+        }
+
+        // Full 128x128x16 voxel grid bijection + Hilbert bitset parity with default raid map
+        let arena = OwnedArena::new_initialized();
+        unsafe {
+            assert_eq!(nt_load_default_raid_map(arena.ptr), 0);
+            let map = &(*arena.ptr).static_voxel_bvh;
+            let mut hbits = std::vec![0u64; 4096];
+            let hbits_arr: &mut [u64; 4096] = hbits.as_mut_slice().try_into().unwrap();
+            safe_core::pack_voxel_grid_hilbert3d(map, hbits_arr);
+
+            let mut solid_count = 0usize;
+            for iz in 0..map_bvh::VOXEL_NZ {
+                for iy in 0..map_bvh::VOXEL_NY {
+                    for ix in 0..map_bvh::VOXEL_NX {
+                        let idx = safe_core::voxel_hilbert3d_index(ix, iy, iz).unwrap();
+                        assert_eq!(safe_core::voxel_hilbert3d_decode(idx), Some([ix, iy, iz]));
+                        let b_row = map_bvh::get_voxel_bit(map, ix as i32, iy as i32, iz as i32);
+                        let b_hil = map_bvh::get_voxel_bit_hilbert3d(hbits_arr, ix as i32, iy as i32, iz as i32);
+                        assert_eq!(b_row, b_hil);
+                        if b_row {
+                            solid_count += 1;
+                        }
+                    }
+                }
+            }
+            assert!(solid_count > 100);
+        }
+    }
+
+    #[test]
+    fn test_readonly_datagram_packing_zero_mutation_and_byte_parity() {
+        let arena = OwnedArena::new_initialized();
+        unsafe {
+            assert_eq!(nt_load_default_raid_map(arena.ptr), 0);
+            assert_eq!(nt_spawn_player(arena.ptr, 0, -4.0, 0.0, 0.0, 0), 0);
+            assert_eq!(nt_spawn_player(arena.ptr, 1, -2.0, 0.5, 0.0, 0), 0);
+            assert_eq!(nt_spawn_player(arena.ptr, 2, 12.0, 0.0, 0.0, 0), 0);
+            assert_eq!(nt_step_kinematics(arena.ptr), 0);
+            let bands = [200u8, 160, 120, 80];
+            assert_eq!(nt_emit_acoustic_event(arena.ptr, 1, -2.0, 0.5, 0.0, bands.as_ptr()), 0);
+
+            let digest_before = nt_hash_arena_deterministic(arena.ptr);
+            let mut ro_buf = [0xAAu8; NT_MTU_CEILING_BYTES];
+            let mut vis_mask = 0u64;
+            let ro_len = nt_pack_client_datagram_readonly(
+                arena.ptr as *const NetTwinArena,
+                0,
+                0,
+                ro_buf.as_mut_ptr(),
+                NT_MTU_CEILING_BYTES as u32,
+                &mut vis_mask,
+            );
+            assert!(ro_len >= 16);
+            assert_eq!(
+                nt_hash_arena_deterministic(arena.ptr),
+                digest_before,
+                "nt_pack_client_datagram_readonly must NEVER mutate arena!"
+            );
+            assert_ne!(vis_mask & 1, 0);
+
+            let mut rw_buf = [0x55u8; NT_MTU_CEILING_BYTES];
+            let rw_len = nt_pack_client_datagram(
+                arena.ptr,
+                0,
+                0,
+                rw_buf.as_mut_ptr(),
+                NT_MTU_CEILING_BYTES as u32,
+            );
+            assert_eq!(ro_len, rw_len);
+            assert_eq!(ro_buf, rw_buf, "readonly datagram must match mutable datagram byte-for-byte");
         }
     }
 }

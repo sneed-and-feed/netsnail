@@ -63,21 +63,21 @@ fn sort_acoustics_canonical(slice: &mut [AcousticImpulse]) {
     }
 }
 
-/// Packs an observer-specific UDP datagram (`<= 1200 B` MTU) into `out_mtu_buf`.
+/// Pure read-only observer datagram serializer operating strictly on `&NetTwinArena` with
+/// **zero arena mutation**, enabling lock-free multi-core fan-out across all 64 observers.
 ///
-/// **Anti-DMA Observational Non-Interference Invariant:**
-/// Actors strictly outside observer `i`'s Minkowski Reachability PVS cone `R_j(dt)` contribute
-/// **zero** entity bytes and never influence any header field, ordering, or checksum.
-/// Returns the exact number of packed bytes (`16..=1200`), or `< 0` on invalid buffer/arguments.
-pub fn pack_client_datagram_impl(
-    arena: &mut NetTwinArena,
+/// Produces byte-for-byte identical MTU payloads (including CRC16, canonical acoustics, and
+/// trailing zero padding) to [`pack_client_datagram_impl`]. Returns `(packed_bytes, vis_mask,
+/// vis_count, acoustic_count)` where `packed_bytes < 0` on invalid arguments.
+pub fn pack_client_datagram_readonly_impl(
+    arena: &NetTwinArena,
     observer_id: u32,
     baseline_ack_tick: u32,
     out_mtu_buf: &mut [u8],
-) -> i32 {
+) -> (i32, u64, u8, u8) {
     let obs = observer_id as usize;
     if obs >= NT_MAX_PLAYERS || out_mtu_buf.len() < DATAGRAM_HEADER_BYTES {
-        return -1;
+        return (-1, 0, 0, 0);
     }
 
     let max_cap = out_mtu_buf.len().min(NT_MTU_CEILING_BYTES);
@@ -165,10 +165,7 @@ pub fn pack_client_datagram_impl(
                 continue;
             }
 
-            // Refresh full 16-byte QuantizedEntityState in ring for visible actor j
             let cur_q = quantize_player_state(&arena.tier_b_poses_plates[cur_slot][j]);
-            arena.client_baseline_snapshots.quantized_ring[cur_slot][j] = cur_q;
-
             let stance_7b = (cur_q.stance_u16 & NT_STANCE_MASK_7BIT) as u8;
 
             let baseline_q_opt = if has_valid_baseline && ((prev_obs_pvs_mask >> j) & 1) != 0 {
@@ -257,8 +254,8 @@ pub fn pack_client_datagram_impl(
         }
     }
 
-    // Record observer's PVS bitmask at cur_slot so future ticks can delta-encode safely
-    arena.client_baseline_snapshots.observer_pvs_ring[obs][cur_slot] = vis_mask;
+    // Note: read-only helper does NOT mutate `observer_pvs_ring`; callers needing stateful
+    // baseline commit use `pack_client_datagram_impl` (which delegates directly here).
 
     // Collect anonymous portal-diffracted AcousticImpulses emitted on server_tick
     let mut pending_acoustics = [AcousticImpulse::default(); 16];
@@ -337,11 +334,45 @@ pub fn pack_client_datagram_impl(
         out_mtu_buf[cursor..max_cap].fill(0);
     }
 
-    arena.telemetry_and_header.last_datagram_bytes = cursor as u32;
+    (cursor as i32, vis_mask, vis_count, serialized_acoustics)
+}
+
+/// Packs an observer-specific UDP datagram (`<= 1200 B` MTU) into `out_mtu_buf` and commits
+/// observer PVS baseline visibility & telemetry counters into `arena`.
+///
+/// **Anti-DMA Observational Non-Interference Invariant:**
+/// Actors strictly outside observer `i`'s Minkowski Reachability PVS cone `R_j(dt)` contribute
+/// **zero** entity bytes and never influence any header field, ordering, or checksum.
+/// Returns the exact number of packed bytes (`16..=1200`), or `< 0` on invalid buffer/arguments.
+pub fn pack_client_datagram_impl(
+    arena: &mut NetTwinArena,
+    observer_id: u32,
+    baseline_ack_tick: u32,
+    out_mtu_buf: &mut [u8],
+) -> i32 {
+    let (packed_bytes, vis_mask, vis_count, serialized_acoustics) =
+        pack_client_datagram_readonly_impl(arena, observer_id, baseline_ack_tick, out_mtu_buf);
+    if packed_bytes < 0 {
+        return packed_bytes;
+    }
+
+    let obs = observer_id as usize;
+    let cur_slot = (arena.telemetry_and_header.server_tick as usize) & 63;
+
+    // Refresh full 16-byte QuantizedEntityState in ring ONLY for visible actors (non-interference!)
+    let mut rem = vis_mask;
+    while rem != 0 {
+        let j = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        arena.client_baseline_snapshots.quantized_ring[cur_slot][j] =
+            quantize_player_state(&arena.tier_b_poses_plates[cur_slot][j]);
+    }
+    arena.client_baseline_snapshots.observer_pvs_ring[obs][cur_slot] = vis_mask;
+    arena.telemetry_and_header.last_datagram_bytes = packed_bytes as u32;
     arena.telemetry_and_header.last_pvs_visible_count = vis_count as u32;
     arena.telemetry_and_header.last_acoustic_impulses = serialized_acoustics as u32;
 
-    cursor as i32
+    packed_bytes
 }
 
 #[inline]
