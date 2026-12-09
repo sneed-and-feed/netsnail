@@ -7,7 +7,7 @@
 //!   with overflow-free evaluation at extreme precisions (e.g. `Pi = 1e80`)
 //! - Parameterized narrow-window witness sweep (`KF_SWEEP_WITNESS`)
 //! - Adaptive multi-scale grid + subdivision turning-point discovery + Brent root-finding (`xtol=1e-14`)
-//! - Exact Theorem 1.2 piece-joining state machine (`Empty`, `All`, `lower ray`, `upper ray`,
+//! - Exact Theorem 2.2 piece-joining state machine (`Empty`, `All`, `lower ray`, `upper ray`,
 //!   `two rays`, `window`, `multi-window`, `mixed`) without the `dir == 0` bound-swap bug
 //!   or `PPD = 40` narrow-window blind spot.
 
@@ -172,7 +172,7 @@ pub fn sigma2(g: f64, pi: f64, lam: f64, sig: f64) -> f64 {
     (sig + noise_term) / (lam + g)
 }
 
-/// Derivative of `sigma2` with respect to `G` (Holder Lemma 3.1):
+/// Derivative of `sigma2` with respect to `G` (Holder Lemma 3.6):
 /// `(G^2 + 2 * lam * G - 2 * sig * Pi) / (2 * Pi * (lam + G)^2)`.
 #[inline]
 pub fn dsigma2_dg(g: f64, pi: f64, lam: f64, sig: f64) -> f64 {
@@ -389,7 +389,35 @@ pub fn eval_builtin_df(sweep_id: u32, th: f64, p1: f64, p2: f64, lam: f64, sig: 
     if th <= 0.0 || !th.is_finite() {
         return f64::NAN;
     }
+    if sweep_id == KF_SWEEP_PRECISION && th < p1 && p1 > 0.0 && p1.is_finite() {
+        return eval_precision_df_scaled_by_pi0(th, p1, p2, lam, sig) / p1;
+    }
     eval_builtin_df_dlogtheta(sweep_id, th, p1, p2, lam, sig) / th
+}
+
+/// Exact factored `Pi0 * (d sigma2 / dPi)` for `KF_SWEEP_PRECISION` when `0 < p < Pi0`
+/// (Holder Lemma 3.7 / Proposition 5.8). Eliminates `+2F^2/lam - 2F^2/lam` catastrophic
+/// cancellation at the `kappa = c / (F * Pi0) = 2` window-onset boundary (`Pi0 = 50.0`)
+/// and avoids both `Pi0^2` overflow and `p^2` underflow.
+#[inline]
+fn eval_precision_df_scaled_by_pi0(p: f64, pi0: f64, c: f64, lam: f64, sig: f64) -> f64 {
+    let v = p / pi0;
+    let den = v + 1.0;
+    let g = c * v / den;
+    let c0_over_pi0 = if lam != 0.0 {
+        let f = sig / lam;
+        if pi0 <= 1.0e150 {
+            lam * (c - 2.0 * f * pi0) / pi0
+        } else {
+            lam * (c / pi0 - 2.0 * f)
+        }
+    } else {
+        -2.0 * sig
+    };
+    let num_s = c0_over_pi0 - 4.0 * sig * v - ((c * (c + lam)) / pi0 + 2.0 * sig) * (v * v);
+    let den2 = den * den;
+    let lp = lam + g;
+    c * num_s / (2.0 * (den2 * den2) * (lp * lp))
 }
 
 /// Evaluates `theta * (df/dtheta)` (proportional to `df/dx` with strictly positive factor `theta`).
@@ -453,20 +481,41 @@ fn eval_builtin_df_dlogtheta(sweep_id: u32, th: f64, p1: f64, p2: f64, lam: f64,
             dsigma2_dg(g, pi, lam, sig) * th_dg
         }
         KF_SWEEP_PRECISION => {
+            // Exact factored derivative (Holder Lemma 3.7 / Proposition 5.8):
+            //   d(sigma2)/dp = c * [lam*Pi0^2*(c - 2*F*Pi0) - 4*sig*Pi0^2*p
+            //                       - (c^2 + lam*c + 2*sig*Pi0)*p^2]
+            //                  / (2 * (p + Pi0)^4 * (lam + G)^2)
+            // Scaled by max(p, Pi0)^4 so x in [-250, +250] and Pi0 = 1e160 never overflow,
+            // and the constant term vanishes identically at kappa = c / (F * Pi0) = 2.
             let pi0 = p1;
             let c = p2;
-            let (g, th_dg) = if th >= pi0 {
+            if pi0 < 0.0 || !pi0.is_finite() {
+                return f64::NAN;
+            }
+            if th >= pi0 {
                 let u = pi0 / th;
                 let den = 1.0 + u;
-                (c / den, c * u / (den * den))
+                let g = c / den;
+                let c0_over_th = if lam != 0.0 {
+                    let f = sig / lam;
+                    if pi0 <= 1.0e150 {
+                        lam * (c - 2.0 * f * pi0) / th
+                    } else {
+                        lam * (c / th - 2.0 * f * u)
+                    }
+                } else {
+                    -2.0 * sig * u
+                };
+                let u2 = u * u;
+                let num_s =
+                    u2 * c0_over_th - 4.0 * sig * u2 - (c * (c + lam)) / th - 2.0 * sig * u;
+                let den2 = den * den;
+                let lp = lam + g;
+                c * num_s / (2.0 * (den2 * den2) * (lp * lp))
             } else {
                 let v = th / pi0;
-                let den = v + 1.0;
-                (c * v / den, c * v / (den * den))
-            };
-            // theta * d(sigma2)/dPi = dsigma2_dG * (th * dG/dPi) + th * (-G^2 / (2 * Pi^2 * (lam + G)))
-            let th_dpi = -(g * g) / (2.0 * th * (lam + g));
-            dsigma2_dg(g, th, lam, sig) * th_dg + th_dpi
+                v * eval_precision_df_scaled_by_pi0(th, pi0, c, lam, sig)
+            }
         }
         _ => f64::NAN,
     }
@@ -499,8 +548,12 @@ fn approx_eq(a: f64, b: f64) -> bool {
 #[inline]
 fn eval_lim(spec: &CurveSpec, x: f64) -> f64 {
     let v = spec.eval_f_at_x(x);
-    if !v.is_finite() || v > BIG {
+    if v.is_nan() {
+        f64::NAN
+    } else if v == f64::INFINITY || v > BIG {
         f64::INFINITY
+    } else if v == f64::NEG_INFINITY || v < -BIG {
+        f64::NEG_INFINITY
     } else {
         v
     }
@@ -639,14 +692,16 @@ fn scan_interval_for_turns(
             if prev_nz_sg != 0 && prev_nz_sg != sg {
                 let root_x = brentq(|xv| fin(spec.eval_df_dx_at_x(xv)), prev_nz_x, x, XTOL);
                 let val = spec.eval_f_at_x(root_x);
-                let tp = KfTurnPoint {
-                    x: root_x,
-                    theta: pow10_f64(root_x),
-                    value: val,
-                    kind: if prev_nz_sg > 0 { KF_TURN_MAX } else { KF_TURN_MIN },
-                    _pad: 0,
-                };
-                insert_turn(turns, num_turns, tp);
+                if !val.is_nan() {
+                    let tp = KfTurnPoint {
+                        x: root_x,
+                        theta: pow10_f64(root_x),
+                        value: val,
+                        kind: if prev_nz_sg > 0 { KF_TURN_MAX } else { KF_TURN_MIN },
+                        _pad: 0,
+                    };
+                    insert_turn(turns, num_turns, tp);
+                }
             }
             prev_nz_x = x;
             prev_nz_sg = sg;
@@ -772,13 +827,16 @@ pub fn analyse_curve(
         let va = vals[p];
         let vb = vals[p + 1];
 
-        // Determine piece direction from endpoints first (exact on monotone pieces), then probe interior
-        let mut dir: i32 = if !approx_eq(va, vb) {
-            if vb > va { 1 } else { -1 }
-        } else {
+        // Determine piece direction from endpoints first (exact on monotone pieces), then probe interior.
+        // Preserve dir == 0 when either endpoint is NaN so undefined curves never fabricate monotonicity.
+        let mut dir: i32 = if va.is_nan() || vb.is_nan() || approx_eq(va, vb) {
             0
+        } else if vb > va {
+            1
+        } else {
+            -1
         };
-        if dir == 0 {
+        if dir == 0 && !va.is_nan() && !vb.is_nan() {
             // Probe interior points for non-zero df/dx
             for k in 1..=7 {
                 let x = blo + (bhi - blo) * (k as f64) / 8.0;
@@ -837,14 +895,21 @@ pub fn analyse_curve(
     res
 }
 
-/// Classifies `F(R2) = {theta : f(theta) > R2}` via Holder (2026) Theorem 1.2 piece-joining.
+/// Classifies `F(R2) = {theta : f(theta) > R2}` via Holder (2026) Theorem 2.2 piece-joining.
+/// Fail-safes to `KF_CLASS_EMPTY` (preserving `NaN` limits in `out.analysis`) if `r2` or either
+/// endpoint limit is `NaN`, rather than fabricating `+inf` / `All`.
 pub fn classify_curve(spec: &CurveSpec, analysis: &KfAnalysisResult, r2: f64) -> KfClassifyResult {
     let mut out = KfClassifyResult {
         analysis: *analysis,
         ..KfClassifyResult::default()
     };
     let n_pieces = analysis.num_pieces as usize;
-    if n_pieces == 0 || n_pieces > MAX_PIECES {
+    if n_pieces == 0
+        || n_pieces > MAX_PIECES
+        || r2.is_nan()
+        || analysis.l_minus.is_nan()
+        || analysis.l_plus.is_nan()
+    {
         return out;
     }
 
@@ -854,6 +919,11 @@ pub fn classify_curve(spec: &CurveSpec, analysis: &KfAnalysisResult, r2: f64) ->
 
     for p in 0..n_pieces {
         let piece = &analysis.pieces[p];
+        if piece.a.is_nan() || piece.b.is_nan() {
+            part_tl[p] = false;
+            part_tr[p] = false;
+            continue;
+        }
         let (lo_v, hi_v, eff_dir) = if piece.dir > 0 || (piece.dir == 0 && piece.b > piece.a) {
             (piece.a, piece.b, 1i32)
         } else {

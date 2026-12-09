@@ -285,11 +285,17 @@ pub unsafe extern "C" fn kf_analyse_sweep(
         lam,
         sig,
     };
-    *out = analyse_curve(&spec, grid_lo, grid_hi, ppd, lim_lo, lim_hi);
-    0
+    let analysis = analyse_curve(&spec, grid_lo, grid_hi, ppd, lim_lo, lim_hi);
+    let rc = if analysis.l_minus.is_nan() || analysis.l_plus.is_nan() {
+        -2
+    } else {
+        0
+    };
+    *out = analysis;
+    rc
 }
 
-/// Runs full analysis + Theorem 1.2 failure-set classification at tolerance `r2` for built-in
+/// Runs full analysis + Theorem 2.2 failure-set classification at tolerance `r2` for built-in
 /// sweep `sweep_id in 0..=5` using standard defaults (`grid=[-60,60], ppd=40, lim=[-250,250]`).
 ///
 /// # Safety
@@ -330,8 +336,14 @@ pub unsafe extern "C" fn kf_classify_sweep(
         DEFAULT_LIM_LO,
         DEFAULT_LIM_HI,
     );
-    *out = classify_curve(&spec, &analysis, r2);
-    0
+    let res = classify_curve(&spec, &analysis, r2);
+    let rc = if res.analysis.l_minus.is_nan() || res.analysis.l_plus.is_nan() {
+        -2
+    } else {
+        0
+    };
+    *out = res;
+    rc
 }
 
 /// Classifies the parameterized narrow-window witness curve
@@ -380,8 +392,14 @@ pub unsafe extern "C" fn kf_classify_narrow_witness(
         DEFAULT_LIM_LO,
         DEFAULT_LIM_HI,
     );
-    *out = classify_curve(&spec, &analysis, r2);
-    0
+    let res = classify_curve(&spec, &analysis, r2);
+    let rc = if res.analysis.l_minus.is_nan() || res.analysis.l_plus.is_nan() {
+        -2
+    } else {
+        0
+    };
+    *out = res;
+    rc
 }
 
 // ============================================================================
@@ -549,9 +567,9 @@ mod tests {
     }
 
     #[test]
-    fn test_prop42_and_all_six_sweeps() {
+    fn test_prop43_prop45_and_all_six_sweeps() {
         let mut res = KfClassifyResult::default();
-        // Prop 4.2 P2 (Pi=60): R2=0.008610330811826106 -> two rays
+        // Proposition 4.3 P2 (Pi=60): R2=0.008610330811826106 -> two rays
         unsafe {
             assert_eq!(
                 kf_classify_sweep(KF_SWEEP_PRIOR, 60.0, 1.0, 1.0, 0.01, 0.008610330811826106, &mut res),
@@ -565,12 +583,114 @@ mod tests {
         assert_eq!(res.analysis.num_turns, 1);
         assert!((res.analysis.turns[0].x - 1.8072777905187851).abs() < 1e-9);
 
-        // Coupling sweep (Pi=1, Pi0=1) -> L_plus = inf, turning point min
+        // Proposition 4.5 coupling sweep (Pi=1, Pi0=1) -> L_plus = inf, turning point min
         unsafe {
             assert_eq!(kf_classify_sweep(KF_SWEEP_COUPLING, 1.0, 1.0, 1.0, 0.01, 0.00998, &mut res), 0);
         }
         assert!(res.analysis.l_plus.is_infinite());
         assert_eq!(res.class_code, KF_CLASS_TWO_RAYS);
+    }
+
+    #[test]
+    fn test_prop58_kappa2_precision_onset_and_nan_failsafe() {
+        let mut res = KfClassifyResult::default();
+
+        // Proposition 5.8 exact window-onset boundary kappa = c / (F * Pi0) = 2:
+        // Pi0 = 50.0, c = 1.0, lam = 1.0, sig = 0.01 (F = 0.01, H = 0.005).
+        // Strictly decreasing on (0, inf) with 0 turning points, approaching L_- = F from below.
+        unsafe {
+            assert_eq!(
+                kf_classify_sweep(KF_SWEEP_PRECISION, 50.0, 1.0, 1.0, 0.01, 0.01, &mut res),
+                0
+            );
+        }
+        assert_eq!(res.analysis.num_turns, 0);
+        assert_eq!(res.analysis.num_pieces, 1);
+        assert_eq!(res.analysis.pieces[0].dir, -1);
+        assert!((res.analysis.l_minus - 0.01).abs() < 1e-15);
+        assert!((res.analysis.l_plus - 0.005).abs() < 1e-15);
+        assert_eq!(res.analysis.approach_minus, KF_APPROACH_BELOW);
+        assert_eq!(res.analysis.approach_plus, KF_APPROACH_ABOVE);
+        assert_eq!(res.class_code, KF_CLASS_EMPTY);
+        assert_eq!(res.is_all, 0);
+        assert_eq!(res.num_components, 0);
+
+        // Interior tolerance R2 = 0.0075 in (H, F) -> lower ray with exact crossing
+        // p^2 - 75*p - 1250 = 0 => p = (75 + 25*sqrt(17)) / 2
+        unsafe {
+            assert_eq!(
+                kf_classify_sweep(KF_SWEEP_PRECISION, 50.0, 1.0, 1.0, 0.01, 0.0075, &mut res),
+                0
+            );
+        }
+        assert_eq!(res.analysis.num_turns, 0);
+        assert_eq!(res.analysis.approach_minus, KF_APPROACH_BELOW);
+        assert_eq!(res.class_code, KF_CLASS_LOWER_RAY);
+        assert_eq!(res.ell, 1);
+        assert_eq!(res.u, 0);
+        assert_eq!(res.k, 0);
+        assert_eq!(res.num_components, 1);
+        let exact_p = 0.5 * (75.0 + 25.0 * (17.0_f64).sqrt());
+        assert!((res.comp_hi[0] - exact_p.log10()).abs() < 1e-12);
+
+        // Floor tolerance R2 = H = 0.005 (approached from above) -> All
+        unsafe {
+            assert_eq!(
+                kf_classify_sweep(KF_SWEEP_PRECISION, 50.0, 1.0, 1.0, 0.01, 0.005, &mut res),
+                0
+            );
+        }
+        assert_eq!(res.analysis.num_turns, 0);
+        assert_eq!(res.analysis.approach_minus, KF_APPROACH_BELOW);
+        assert_eq!(res.class_code, KF_CLASS_ALL);
+        assert_eq!(res.is_all, 1);
+
+        // Derivative remains strictly negative (never positive) across small p
+        for &exp in &[-60.0_f64, -30.0, -15.0, -6.0, 0.0, 2.0] {
+            let p = 10.0_f64.powf(exp);
+            let df = kf_sweep_eval_df(KF_SWEEP_PRECISION, p, 50.0, 1.0, 1.0, 0.01);
+            assert!(df < 0.0, "expected df < 0 at 10^{exp}, got {df:e}");
+        }
+
+        // NaN curve handling: preserve NaN in L_minus/L_plus and fail-safe rather than returning All
+        let nan_spec = CurveSpec::Builtin {
+            sweep_id: 99,
+            p1: 1.0,
+            p2: 1.0,
+            lam: 1.0,
+            sig: 0.01,
+        };
+        let nan_analysis = analyse_curve(
+            &nan_spec,
+            DEFAULT_GRID_LO,
+            DEFAULT_GRID_HI,
+            DEFAULT_PPD,
+            DEFAULT_LIM_LO,
+            DEFAULT_LIM_HI,
+        );
+        assert!(nan_analysis.l_minus.is_nan());
+        assert!(nan_analysis.l_plus.is_nan());
+        assert_eq!(nan_analysis.limit_check_lo, 0);
+        assert_eq!(nan_analysis.limit_check_hi, 0);
+        assert_eq!(nan_analysis.approach_minus, KF_APPROACH_NA_INF);
+        assert_eq!(nan_analysis.approach_plus, KF_APPROACH_NA_INF);
+        let nan_cls = classify_curve(&nan_spec, &nan_analysis, 0.005);
+        assert!(nan_cls.analysis.l_minus.is_nan());
+        assert_eq!(nan_cls.is_all, 0);
+        assert_eq!(nan_cls.class_code, KF_CLASS_EMPTY);
+        assert_eq!(nan_cls.num_components, 0);
+
+        // Degenerate Pi = 0 in prior_sweep yields NaN limit -> C-ABI returns -2 and never classifies as All
+        let mut deg_res = KfClassifyResult::default();
+        unsafe {
+            assert_eq!(
+                kf_classify_sweep(KF_SWEEP_PRIOR, 0.0, 1.0, 1.0, 0.01, 0.005, &mut deg_res),
+                -2
+            );
+        }
+        assert!(deg_res.analysis.l_minus.is_nan());
+        assert_eq!(deg_res.is_all, 0);
+        assert_eq!(deg_res.class_code, KF_CLASS_EMPTY);
     }
 
     #[test]
