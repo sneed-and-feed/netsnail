@@ -221,7 +221,8 @@ pub fn hilbert2d_decode(h: u32, bits: u32) -> [u32; 2] {
 /// Decomposes `(ix, iy, iz)` into:
 /// - `tile_h = hilbert2d_encode(ix >> 4, iy >> 4, 3)` (`8x8` macro-columns -> 6 bits)
 /// - `local_h = hilbert3d_encode(ix & 15, iy & 15, iz & 15, 4)` (`16x16x16` cube -> 12 bits)
-/// returning `(tile_h << 12) | local_h` in `0..262_144`.
+///
+/// Returns `(tile_h << 12) | local_h` in `0..262_144`.
 ///
 /// Each 64-bit word (`index >> 6`) packs a `4x4x4` spatial voxel brick; each 64-byte cache line
 /// (`8` `u64` words) packs a full `8x8x8` spatial octant.
